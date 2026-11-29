@@ -196,3 +196,34 @@ def test_long_panel_is_split_on_gutter_crossed_by_art() -> None:
     glued_top = 3 * 200 + 3 * 30
     assert boxes[3][1] == glued_top
     assert boxes[4][1] == glued_top + 360
+
+
+def test_long_panel_split_never_cuts_through_a_speech_bubble() -> None:
+    """A dark bubble with a bright outline sitting on the black gutter must stay whole."""
+    width = 400
+    white = np.full((30, width, 3), 255, dtype=np.uint8)
+    normal = [_make_textured_block(200, width, (150, 150, 150), seed=s) for s in range(4)]
+    top_art = _make_textured_block(300, width, (120, 90, 160), 40)
+    gutter = np.zeros((160, width, 3), dtype=np.uint8)
+    bottom_art = _make_textured_block(300, width, (120, 90, 160), 41)
+    glued = np.concatenate([top_art, gutter, bottom_art], axis=0)
+    # Bright strokes run through the gutter (like flames/lightning), so only the loose split can cut it.
+    for x in (15, 370):
+        glued[250:520, x : x + 12] = (90, 150, 255)
+    # Bubble: black ellipse with a pink border straddling the top edge of the gutter
+    # (the whole gutter band near it looks "black enough" to cut through).
+    cv2.ellipse(glued, (200, 310), (90, 60), 0, 0, 360, (0, 0, 0), -1)
+    cv2.ellipse(glued, (200, 310), (90, 60), 0, 0, 360, (230, 60, 120), 3)
+    cv2.putText(glued, "AH", (175, 320), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (230, 60, 120), 2)
+    parts = [normal[0], white, normal[1], white, glued, white, normal[2], white, normal[3]]
+    strip = np.concatenate(parts, axis=0)
+    glued_top = 2 * 200 + 2 * 30
+
+    boxes = detect_gutter_panels(strip)
+
+    inside = [b for b in boxes if glued_top <= b[1] < glued_top + 760]
+    assert len(inside) == 2  # still split...
+    bubble_top, bubble_bottom = glued_top + 310 - 63, glued_top + 310 + 63
+    for _, y, _, h in inside:  # ...but no panel boundary crosses the bubble
+        assert not (bubble_top < y < bubble_bottom)
+        assert not (bubble_top < y + h < bubble_bottom)

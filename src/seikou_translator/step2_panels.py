@@ -132,6 +132,20 @@ def detect_gutter_panels(
     return split_long_panels(stitched, panels, min_panel_height=min_panel_height)
 
 
+def _loose_background_rows(
+    crop: np.ndarray,
+    color_tol: int = 12,
+    dark_max: float = 30.0,
+    light_min: float = 225.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per row: fraction of pixels matching the row's median color, and whether that color is black/white."""
+    a = crop.astype(np.int16)
+    med = np.median(a, axis=1, keepdims=True)
+    frac = (np.abs(a - med).max(axis=2) <= color_tol).mean(axis=1)
+    lum = med[:, 0, :].mean(axis=1)
+    return frac, (lum <= dark_max) | (lum >= light_min)
+
+
 def _find_loose_gutters(
     crop: np.ndarray,
     min_bg_fraction: float = 0.8,
@@ -146,11 +160,8 @@ def _find_loose_gutters(
     A row counts when most of its pixels share the row's median color and that color
     is near black or near white. Short interruptions (<= max_gap rows) are bridged.
     """
-    a = crop.astype(np.int16)
-    med = np.median(a, axis=1, keepdims=True)
-    frac = (np.abs(a - med).max(axis=2) <= color_tol).mean(axis=1)
-    lum = med[:, 0, :].mean(axis=1)
-    mask = (frac >= min_bg_fraction) & ((lum <= dark_max) | (lum >= light_min))
+    frac, bw = _loose_background_rows(crop, color_tol, dark_max, light_min)
+    mask = (frac >= min_bg_fraction) & bw
     runs = _find_true_runs(mask)
     merged: list[tuple[int, int]] = []
     for start, end in runs:
@@ -159,6 +170,93 @@ def _find_loose_gutters(
         else:
             merged.append((start, end))
     return [(s, e) for s, e in merged if e - s >= min_gutter_height]
+
+
+def _rows_blocked_by_objects(
+    crop: np.ndarray,
+    y_from: int,
+    y_to: int,
+    bg_lum: float,
+    margin: int = 800,
+    min_w: int = 40,
+    min_h: int = 30,
+    max_h: int = 700,
+    min_fill: float = 0.4,
+    max_edge_span: float = 0.5,
+    diff_threshold: int = 40,
+) -> np.ndarray:
+    """Mark rows in [y_from, y_to) that a cut must not cross (speech bubbles).
+
+    A bubble shows up as a compact, roundish region (fills most of its bounding box):
+    either background color enclosed by an outline (e.g. a black bubble with a pink
+    border on a black gutter), or a solid blob of the opposite extreme color (a white
+    bubble on a black gutter, or vice versa). Thin strokes such as lightning are not
+    compact, so cutting across them is still allowed. Bubbles are rounded, so they are
+    narrow right at their top and bottom; a region with a long flat top/bottom edge is
+    a piece of gutter boxed in by panel borders, not a bubble.
+    """
+    height = crop.shape[0]
+    w0, w1 = max(0, y_from - margin), min(height, y_to + margin)
+    gray = cv2.cvtColor(crop[w0:w1], cv2.COLOR_RGB2GRAY).astype(np.int16)
+    win_h, win_w = gray.shape
+    non_bg = (np.abs(gray - int(bg_lum)) > diff_threshold).astype(np.uint8)
+    non_bg = cv2.dilate(non_bg, np.ones((3, 3), np.uint8))
+    bg_dark = bg_lum < 128
+    opposite = ((gray >= 225) if bg_dark else (gray <= 30)).astype(np.uint8)
+
+    blocked = np.zeros(y_to - y_from, dtype=bool)
+    for mask, enclosed_only in ((1 - non_bg, True), (opposite, False)):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+        for i in range(1, count):
+            left, top, w, h, area = stats[i]
+            if w < min_w or h < min_h or h > max_h or area < min_fill * w * h:
+                continue
+            touches = left == 0 or top == 0 or left + w == win_w or top + h == win_h
+            if touches:
+                continue  # open to the outside (gutter/background), or cut off by the window
+            inset = max(2, h // 40)
+            top_span = int(np.count_nonzero(labels[top + inset, left : left + w] == i))
+            bottom_span = int(np.count_nonzero(labels[top + h - 1 - inset, left : left + w] == i))
+            if max(top_span, bottom_span) > max_edge_span * w:
+                continue  # flat top/bottom edge: boxed in by panel borders
+            # Pad by the outline thickness so the cut also clears the bubble border.
+            y0 = w0 + top - 8 - y_from
+            y1 = w0 + top + h + 8 - y_from
+            blocked[max(0, y0) : max(0, min(len(blocked), y1))] = True
+    return blocked
+
+
+def _safe_cut(
+    crop: np.ndarray,
+    band: tuple[int, int],
+    search: int = 300,
+    min_bg_fraction_outside: float = 0.5,
+) -> tuple[int, int] | None:
+    """Return the rows to drop between two panels near ``band``, never through a bubble.
+
+    Prefers the largest bubble-free run inside the band; otherwise the nearest
+    bubble-free, mostly-background row within ``search`` px (a zero-height cut).
+    """
+    start, end = band
+    height = crop.shape[0]
+    lo, hi = max(0, start - search), min(height, end + search)
+    frac, bw = _loose_background_rows(crop[lo:hi])
+    bg_lum = float(np.median(crop[start:end].reshape(-1, 3), axis=0).mean())
+    blocked = _rows_blocked_by_objects(crop, lo, hi, bg_lum)
+
+    in_band = ~blocked[start - lo : end - lo]
+    runs = _find_true_runs(in_band)
+    if runs:
+        s, e = max(runs, key=lambda r: r[1] - r[0])
+        return (int(start + s), int(start + e))
+
+    ok = ~blocked & bw & (frac >= min_bg_fraction_outside)
+    candidates = [int(lo + i) for i in np.flatnonzero(ok)]
+    if not candidates:
+        return None
+    center = (start + end) / 2.0
+    y = min(candidates, key=lambda c: abs(c - center))
+    return (y, y)
 
 
 def split_long_panels(
@@ -170,7 +268,8 @@ def split_long_panels(
     """Split panels much taller than usual along loosely-uniform black/white gutters.
 
     Strict gutter detection misses gutters that art crosses; the looser test is only
-    applied to unusually long panels so dark scenes elsewhere are never cut.
+    applied to unusually long panels so dark scenes elsewhere are never cut. A cut
+    never goes through a speech bubble: it moves next to it, or is skipped.
     """
     if len(panels) < 3:
         return panels
@@ -180,11 +279,15 @@ def split_long_panels(
         if h <= long_factor * median_h:
             result.append((x, y, w, h))
             continue
-        cuts = [
-            (s, e)
-            for s, e in _find_loose_gutters(stitched[y : y + h, x : x + w])
-            if s >= min_panel_height and h - e >= min_panel_height
-        ]
+        crop = stitched[y : y + h, x : x + w]
+        cuts: list[tuple[int, int]] = []
+        for band in _find_loose_gutters(crop):
+            cut = _safe_cut(crop, band)
+            if cut is None:
+                continue
+            s, e = cut
+            if s >= min_panel_height and h - e >= min_panel_height and (not cuts or s >= cuts[-1][1]):
+                cuts.append(cut)
         top = 0
         for s, e in cuts + [(h, h)]:
             if s - top >= min_panel_height:

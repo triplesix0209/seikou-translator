@@ -308,3 +308,40 @@ def test_capture_escalates_scroll_when_small_scrolls_are_ignored(tmp_path: Path)
 
     slices = [np.asarray(cv2.cvtColor(cv2.imread(str(out_dir / f)), cv2.COLOR_BGR2RGB)) for f in manifest["files"]]
     assert np.array_equal(np.concatenate(slices, axis=0), strip)
+
+
+def test_esc_stops_capture_immediately_and_keeps_slices(tmp_path: Path) -> None:
+    """Esc pressed during a wait must stop at once (no more scrolling) and keep what was captured."""
+    width, win_h = 240, 200
+    strip = _make_rich_strip(3000, width, seed=99)
+    state = {"y": 0, "scrolls": 0, "sleeps": 0, "sleeps_at_esc": -1}
+
+    def fake_grab(_region: Region) -> np.ndarray:
+        return strip[state["y"] : state["y"] + win_h].copy()
+
+    def fake_scroll() -> None:
+        state["scrolls"] += 1
+        state["y"] = min(len(strip) - win_h, state["y"] + 120)
+        if state["scrolls"] == 2:
+            state["sleeps_at_esc"] = state["sleeps"]
+
+    def fake_sleep(_t: float) -> None:
+        state["sleeps"] += 1
+
+    out_dir = tmp_path / "cap"
+    manifest = capture_scrolling_region(
+        region=(0, 0, width, win_h),
+        output_dir=out_dir,
+        interval=0.5,
+        delay=0.0,
+        grab_fn=fake_grab,
+        scroll_fn=fake_scroll,
+        sleep_fn=fake_sleep,
+        stop_check=lambda: state["scrolls"] >= 2,  # "Esc" pressed right after the 2nd scroll
+        log_fn=None,
+    )
+
+    assert state["scrolls"] == 2
+    assert state["sleeps"] == state["sleeps_at_esc"]  # no waiting at all after Esc
+    assert manifest["saved_slices"] >= 1
+    assert all((out_dir / f).exists() for f in manifest["files"])

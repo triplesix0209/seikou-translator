@@ -19,6 +19,7 @@ from seikou_translator.step2_panels import _save_rgb_array, list_image_files, pr
 Region = tuple[int, int, int, int]  # (left, top, width, height)
 WHEEL_NOTCH = 120  # one mouse-wheel "click" in Windows wheel units
 MAX_NOTCHES = 40
+DRAG_RATIO = 0.6  # click-drag scroll distance as a fraction of the region height
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -475,38 +476,62 @@ def _make_default_grab_fn() -> Callable[[Region], np.ndarray]:
     return _grab
 
 
-def focus_window_at(x: int, y: int) -> bool:
-    """Bring the top-level window under screen point (x, y) to the foreground (Windows).
-
-    After the region overlay closes, focus goes back to the console, so wheel/key
-    events would reach the console instead of the browser. Returns True on success.
-    """
+def is_running_as_admin() -> bool:
+    """True if this process is elevated (Run as administrator)."""
     if sys.platform != "win32":
         return False
     try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def window_needs_admin(x: int, y: int) -> tuple[bool, str]:
+    """Return (elevated, title) for the top-level window under screen point (x, y).
+
+    Windows (UIPI) silently drops mouse/keyboard input that a normal process sends to
+    a window running as administrator, so scrolling such a window (e.g. Androws)
+    only works when this program is elevated too.
+    """
+    if sys.platform != "win32":
+        return False, ""
+    try:
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
+        user32, kernel32, advapi32 = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.advapi32
         user32.WindowFromPoint.restype = wintypes.HWND
         user32.WindowFromPoint.argtypes = [wintypes.POINT]
         user32.GetAncestor.restype = wintypes.HWND
         user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
         hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
-        if not hwnd:
-            return False
-        root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
+        root = user32.GetAncestor(hwnd, 2) if hwnd else None  # GA_ROOT
         if not root:
-            return False
-        if user32.GetForegroundWindow() == root:
-            return True
-        # Windows only lets the foreground process hand focus away; a synthetic Alt
-        # tap lifts that restriction for SetForegroundWindow.
-        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
-        user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
-        user32.SetForegroundWindow(root)
-        return bool(user32.GetForegroundWindow() == root)
+            return False, ""
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(root, buf, 256)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
+        process = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not process:
+            return False, buf.value
+        try:
+            token = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(process, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                return True, buf.value  # access denied to a normal process: it is elevated
+            try:
+                elevation = wintypes.DWORD()
+                size = wintypes.DWORD()
+                ok = advapi32.GetTokenInformation(
+                    token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(size)
+                )  # TokenElevation
+                return bool(ok and elevation.value), buf.value
+            finally:
+                kernel32.CloseHandle(token)
+        finally:
+            kernel32.CloseHandle(process)
     except Exception:
-        return False
+        return False, ""
 
 
 def _make_default_scroll_fn(
@@ -526,11 +551,27 @@ def _make_default_scroll_fn(
     pyautogui.PAUSE = 0
     cx = region[0] + region[2] // 2
     cy = region[1] + region[3] // 2
+
+    def _drag_scroll() -> None:
+        """Click-drag upward like a finger swipe (Android emulators ignore the wheel)."""
+        top, height = region[1], region[3]
+        y0 = top + int(height * 0.85)
+        y1 = y0 - int(height * DRAG_RATIO)
+        pyautogui.moveTo(cx, y0)
+        pyautogui.mouseDown()
+        steps = 20
+        for i in range(1, steps + 1):
+            pyautogui.moveTo(cx, y0 + (y1 - y0) * i // steps)
+            time.sleep(0.012)
+        # Hold still before releasing so the app does not "fling" the page further.
+        time.sleep(0.2)
+        pyautogui.mouseUp()
+
     def _scroll(amount: int | None = None) -> None:
+        if scroll_method == "drag":
+            _drag_scroll()
+            return
         pyautogui.moveTo(cx, cy)
-        # Cheap no-op when the page window is already in front; re-focuses it if the
-        # console (or anything else) took focus back.
-        focus_window_at(cx, cy)
         if scroll_method == "wheel":
             # Many pages/apps only honour ONE notch per wheel event (and some ignore
             # huge deltas entirely), so send the amount as a burst of single notches.
@@ -551,11 +592,12 @@ def _make_default_scroll_fn(
 
 
 def _esc_pressed() -> bool:
-    """Return True if Esc is currently held down (works even when the console is not focused)."""
+    """Return True if Esc is held down or was tapped since the last call (any window focused)."""
     if sys.platform != "win32":
         return False
     try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
+        # 0x8000 = down right now, 0x0001 = pressed since the previous call (catches quick taps).
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8001)
     except Exception:
         return False
 
@@ -724,7 +766,7 @@ def capture_scrolling_region(
     regardless of chapter length. Only the first ``warmup_frames`` frames are buffered
     (to detect frozen title bars) before streaming starts.
     """
-    if scroll_method not in {"wheel", "pagedown", "down"}:
+    if scroll_method not in {"wheel", "pagedown", "down", "drag"}:
         raise ValueError(f"Unsupported scroll_method: {scroll_method}")
 
     ext = image_format.lower().lstrip(".")
@@ -736,6 +778,8 @@ def capture_scrolling_region(
         grab_fn = _make_default_grab_fn()
 
     interrupt_types: tuple[type[BaseException], ...] = (KeyboardInterrupt,)
+    # Only our own wheel scroller can be swapped for click-drag (tests pass their own).
+    can_fallback_to_drag = scroll_fn is None and scroll_method == "wheel"
     if scroll_fn is None:
         enable_windows_dpi_awareness()
         scroll_fn, failsafe_exc = _make_default_scroll_fn(region, scroll_method, scroll_amount)
@@ -750,6 +794,22 @@ def capture_scrolling_region(
 
     if sleep_fn is None:
         sleep_fn = time.sleep
+    raw_sleep = sleep_fn
+
+    class _StopRequested(Exception):
+        pass
+
+    def nap(seconds: float) -> None:
+        """Sleep in small slices so Esc stops the capture right away, not after the wait."""
+        if seconds <= 0:
+            return
+        slices = max(1, int(np.ceil(seconds / 0.05)))
+        for _ in range(slices):
+            if stop_check():
+                raise _StopRequested
+            raw_sleep(seconds / slices)
+
+    sleep_fn = nap
 
     def log(msg: str) -> None:
         if log_fn is not None:
@@ -887,8 +947,6 @@ def capture_scrolling_region(
             prev = cur
         return prev
 
-    if delay > 0:
-        sleep_fn(delay)
 
     last_frame: np.ndarray | None = None
     unchanged_count = 0
@@ -898,11 +956,22 @@ def capture_scrolling_region(
     stopped_by_user = False
     t0 = time.monotonic()
 
+    if stop_check is _esc_pressed:
+        stop_check()  # drop an Esc tap left over from before the capture started
     try:
+        if delay > 0:
+            sleep_fn(delay)
         frame = grab_fn(region)
         while True:
             if last_frame is not None and frames_are_similar(last_frame, frame, threshold=stop_threshold):
                 unchanged_count += 1
+                if can_fallback_to_drag and unchanged_count >= 2:
+                    can_fallback_to_drag = False
+                    log("  Mouse wheel does not scroll this page -> switching to click-drag scrolling.")
+                    scroll_fn, _ = _make_default_scroll_fn(region, "drag", scroll_amount)
+                    scroll_method = "drag"
+                    adaptive = False
+                    unchanged_count = 0
                 if unchanged_count >= patience:
                     log("  Page stopped scrolling -> assuming end of chapter.")
                     break
@@ -964,7 +1033,7 @@ def capture_scrolling_region(
             if stop_check():
                 stopped_by_user = True
                 break
-    except interrupt_types:
+    except (_StopRequested, *interrupt_types):
         stopped_by_user = True
 
     if stopped_by_user:
@@ -1019,9 +1088,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--scroll-method",
-        choices=["wheel", "pagedown", "down"],
+        choices=["wheel", "pagedown", "down", "drag"],
         default="wheel",
-        help="How to scroll between screenshots.",
+        help="How to scroll between screenshots (drag = click-drag like a finger swipe; "
+        "wheel falls back to drag automatically when the page ignores the wheel).",
     )
     parser.add_argument(
         "--scroll-amount",
@@ -1143,6 +1213,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             region = select_region_interactive()
 
+        if not is_running_as_admin():
+            cx, cy = region[0] + region[2] // 2, region[1] + region[3] // 2
+            elevated, title = window_needs_admin(cx, cy)
+            if elevated:
+                print(
+                    f"[ERROR] The window under the capture area ({title or 'unknown'}) runs as administrator.
+"
+                    "        Windows blocks scrolling it from a normal console, so the capture would stay on one page.
+"
+                    "        Close this window and start run.bat with right-click > 'Run as administrator'."
+                )
+                return 2
+
         end_marker = None
         if args.end_marker is not None:
             if args.end_marker.exists():
@@ -1154,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.delay > 0:
             print(
                 f"Starting capture in {args.delay:.1f}s... "
-                "(Hold Esc, or move the mouse to the top-left corner (0,0) to stop early)"
+                "(Press Esc, or move the mouse to the top-left corner (0,0) to stop early)"
             )
 
         manifest = capture_scrolling_region(
