@@ -94,13 +94,6 @@ def select_region_drag() -> Region:
 
     canvas = tk.Canvas(root, bg="black", highlightthickness=0, cursor="crosshair")
     canvas.pack(fill="both", expand=True)
-    canvas.create_text(
-        vwidth // 2,
-        40,
-        text="Keo chuot de chon khung truyen  -  Esc de huy",
-        fill="white",
-        font=("Segoe UI", 20, "bold"),
-    )
 
     state: dict[str, Any] = {"start": None, "rect": None, "result": None}
 
