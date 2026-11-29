@@ -559,6 +559,7 @@ def review_layout_gui(
     text_edit = tk.Text(edit_box, height=6, wrap="word", font=("Segoe UI", 11), undo=True,
                         bg="#111", fg="#fff", insertbackground="#fff", relief="flat")
     text_edit.pack(fill="x", pady=2)
+    state["edit_id"] = ""  # sentinel: forces the first load_editor() call to run
     tk.Frame(right, bg="#222").pack(side="top", fill="both", expand=True)  # spacer
     footer = tk.Frame(right, bg="#222")
     footer.pack(side="bottom", fill="x", padx=8, pady=8)
