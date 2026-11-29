@@ -297,11 +297,66 @@ def _has_cjk(text: str) -> bool:
     return any("㐀" <= ch <= "鿿" or "豈" <= ch <= "﫿" for ch in text)
 
 
+WATERMARK_CHARS = set("腾讯动漫")
+
+
+def rescue_missed_lines(
+    image_rgb: np.ndarray,
+    lines: list[TextLine],
+    ocr_fn: OcrFn,
+    bright_threshold: int = 200,
+    min_area_ratio: float = 0.003,
+    max_area_ratio: float = 0.5,
+    min_score: float = 0.6,
+) -> list[TextLine]:
+    """Second OCR pass on bubbles the whole-panel OCR found no text in.
+
+    Very short lines (e.g. "哦?" alone in a big bubble) are often missed on the full
+    panel but read fine when the bubble is cropped (and enlarged if small). Only flat,
+    bright regions (real bubbles, not glows) without any detected text are retried.
+    """
+    h, w = image_rgb.shape[:2]
+    labels, stats = _bright_components(image_rgb, bright_threshold)
+    centers = []
+    for line in lines:
+        if not _is_noise(line, min_score):
+            x0, y0, x1, y1 = line.rect
+            centers.append(((x0 + x1) / 2, (y0 + y1) / 2))
+    extra: list[TextLine] = []
+    for label in range(1, len(stats)):
+        x, y, bw, bh, area = (int(v) for v in stats[label])
+        if not (min_area_ratio * w * h <= area <= max_area_ratio * w * h) or bw >= w * 0.98:
+            continue
+        if any(x <= cx <= x + bw and y <= cy <= y + bh for cx, cy in centers):
+            continue  # already has text
+        pixels = image_rgb[labels == label]
+        if float(np.median(pixels)) < 215 or float(pixels.astype(np.float32).std(axis=0).mean()) > 14:
+            continue  # gradient / highlight in the artwork, not a bubble
+        pad = 10
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(w, x + bw + pad), min(h, y + bh + pad)
+        crop = image_rgb[y0:y1, x0:x1]
+        scale = 2.0 if min(crop.shape[:2]) < 300 else 1.0
+        if scale != 1.0:
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        for line in ocr_fn(crop):
+            mapped = TextLine(
+                text=line.text,
+                score=line.score,
+                polygon=[[int(round(px / scale)) + x0, int(round(py / scale)) + y0] for px, py in line.polygon],
+            )
+            if not _is_noise(mapped, min_score):
+                extra.append(mapped)
+    return extra
+
+
 def _is_noise(line: TextLine, min_score: float) -> bool:
     """Drop OCR garbage: low score, or short non-Chinese strings that aren't punctuation."""
     text = line.text.strip()
     if not text or line.score < min_score:
         return True
+    if len(text) >= 2 and all(ch in WATERMARK_CHARS for ch in text):
+        return True  # the site watermark (腾讯动漫), not dialogue
     if _has_cjk(text):
         return False
     if all(ch in "?!？！…·.。，,~～-—" for ch in text):
@@ -862,7 +917,9 @@ def detect_panels(
     for p_idx, name in enumerate(panels, start=1):
         with Image.open(panels_dir / name) as img:
             image = np.asarray(img.convert("RGB"), dtype=np.uint8)
-        bubbles = detect_bubbles(image, ocr_fn(image))
+        lines = ocr_fn(image)
+        lines += rescue_missed_lines(image, lines, ocr_fn)
+        bubbles = detect_bubbles(image, lines)
         stem = Path(name).stem
         suffix = stem.split("_")[-1]
         # "034" -> p034_bNN; a split part "034b" -> p034b_bNN (never clashes with other panels).
