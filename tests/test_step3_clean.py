@@ -159,3 +159,33 @@ def test_review_decisions_are_applied_and_remembered(tmp_path: Path) -> None:
     assert process_panels(panels_dir, tmp_path / "x", ocr_fn=lambda _img: lines,
                           review_fn=lambda _r: False, log_fn=None) is None
     assert not (tmp_path / "x" / "dialogues.json").exists()
+
+
+def test_detect_bubbles_finds_dark_bubbles_but_not_text_on_art() -> None:
+    """Black bubbles with a colored border (pink text) are bubbles; text on busy art is not."""
+    rng = np.random.default_rng(3)
+    img = rng.integers(60, 200, size=(600, 500, 3), dtype=np.uint8)
+    # Two touching black bubbles with a pink border, like a double speech bubble.
+    for cy in (150, 300):
+        cv2.ellipse(img, (250, cy), (170, 85), 0, 0, 360, (230, 50, 110), 4)
+    for cy in (150, 300):
+        cv2.ellipse(img, (250, cy), (166, 81), 0, 0, 360, (0, 0, 0), -1)
+
+    def pink_glyphs(x0: int, y0: int, x1: int, y1: int) -> None:
+        for x in range(x0 + 4, x1 - 14, 26):
+            cv2.rectangle(img, (x, y0 + 8), (x + 12, y1 - 8), (230, 50, 110), -1)
+
+    lines = []
+    # Bubble 1: two lines whose rects overlap a little (like real OCR output).
+    for text, rect in [("小心点", (150, 110, 330, 145)), ("和我一样", (150, 140, 350, 175)),
+                       ("似乎是", (160, 285, 330, 320))]:
+        pink_glyphs(*rect)
+        lines.append(_line(text, *rect))
+    lines.append(_line("旁白文字", 40, 500, 260, 540))  # text right on the noisy artwork
+
+    bubbles = detect_bubbles(img, lines)
+
+    dark = sorted((b for b in bubbles if b.kind in ("bubble", "box")), key=lambda b: b.bbox[1])
+    assert [b.text for b in dark] == ["小心点和我一样", "似乎是"]
+    assert all(b.fill_color == (0, 0, 0) for b in dark)
+    assert [b.kind for b in bubbles if b.text == "旁白文字"] == ["text"]

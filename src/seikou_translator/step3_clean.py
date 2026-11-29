@@ -349,6 +349,144 @@ def _bright_components(image_rgb: np.ndarray, threshold: int) -> tuple[np.ndarra
     return labels, stats
 
 
+def _flat_region_around(
+    image_rgb: np.ndarray,
+    rect: tuple[int, int, int, int],
+    tol: int = 18,
+    ring: int = 6,
+    text_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, tuple[int, int, int]] | None:
+    """Flat single-color region that encloses a text rect (e.g. a black bubble with a colored border).
+
+    The background color is taken from a thin ring just outside the text; the region is
+    the connected area of that color touching the ring.
+    """
+    h, w = image_rgb.shape[:2]
+    x0, y0, x1, y1 = rect
+    ox0, oy0 = max(0, x0 - ring), max(0, y0 - ring)
+    ox1, oy1 = min(w, x1 + ring), min(h, y1 + ring)
+    outer = np.zeros((h, w), dtype=bool)
+    outer[oy0:oy1, ox0:ox1] = True
+    outer[max(0, y0) : y1, max(0, x0) : x1] = False
+    if text_mask is not None:
+        outer &= ~text_mask  # neighbouring lines of the same paragraph are not background
+    ring_px = image_rgb[outer]
+    if ring_px.size == 0:
+        return None
+    color = np.median(ring_px, axis=0)
+    if float(np.abs(ring_px.astype(np.float32) - color).max(axis=1).mean()) > tol:
+        return None  # the text does not sit on one flat color
+    same = (np.abs(image_rgb.astype(np.int16) - color.astype(np.int16)).max(axis=2) <= tol).astype(np.uint8)
+    _, labels, _, _ = cv2.connectedComponentsWithStats(same, connectivity=4)
+    ring_labels = labels[outer & (same > 0)]
+    if ring_labels.size == 0:
+        return None
+    values, counts = np.unique(ring_labels, return_counts=True)
+    region = labels == int(values[np.argmax(counts)])
+    return region, (int(color[0]), int(color[1]), int(color[2]))
+
+
+def _region_bubbles(
+    region: np.ndarray,
+    color: tuple[int, int, int],
+    group: list[TextLine],
+) -> list[Bubble]:
+    """Turn one filled region (holes from the text closed) into one bubble per paragraph."""
+    contours, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros(region.shape, dtype=np.uint8)
+    cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
+    x, y, bw, bh = cv2.boundingRect(filled)
+    kind = "box" if float(filled.sum()) / max(1, bw * bh) > 0.92 else "bubble"
+    bubbles: list[Bubble] = []
+    groups = _cluster_lines(group)
+    for part, sub in zip(_split_region(filled.astype(bool), groups), groups):
+        part_u8 = part.astype(np.uint8)
+        part_contours, _ = cv2.findContours(part_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not part_contours:
+            continue
+        biggest = max(part_contours, key=cv2.contourArea)
+        approx = cv2.approxPolyDP(biggest, 2.0, True).reshape(-1, 2).tolist()
+        px, py, pw, ph = cv2.boundingRect(part_u8)
+        bubbles.append(
+            Bubble(
+                kind=kind,
+                lines=sub,
+                mask=part,
+                fill_color=color,
+                bbox=(int(px), int(py), int(pw), int(ph)),
+                polygon=[[int(a), int(b)] for a, b in approx],
+            )
+        )
+    return bubbles
+
+
+def _dark_bubbles(
+    image_rgb: np.ndarray,
+    lines: list[TextLine],
+    max_bubble_ratio: float,
+    min_margin: int = 10,
+) -> tuple[list[Bubble], list[TextLine]]:
+    """Find bubbles whose fill is not bright (black/colored bubbles) for lines left over.
+
+    A candidate must be a flat region that surrounds the text with some margin on every
+    side, stays well inside the panel and is not too big, so text drawn on artwork or
+    on a page-wide background is left alone.
+    """
+    h, w = image_rgb.shape[:2]
+    text_mask = np.zeros((h, w), dtype=bool)
+    for line in lines:
+        x0, y0, x1, y1 = line.rect
+        text_mask[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)] = True
+    found: list[tuple[np.ndarray, tuple[int, int, int], list[TextLine]]] = []
+    rest: list[TextLine] = []
+    for line in lines:
+        x0, y0, x1, y1 = line.rect
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        flat = (
+            _flat_region_around(image_rgb, (x0, y0, x1, y1), text_mask=text_mask)
+            if x1 > x0 and y1 > y0
+            else None
+        )
+        if flat is None:
+            rest.append(line)
+            continue
+        region, color = flat
+        ys, xs = np.nonzero(region)
+        rx0, ry0, rx1, ry1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+        encloses = (
+            rx0 <= x0 - min_margin and ry0 <= y0 - min_margin
+            and rx1 >= x1 + min_margin and ry1 >= y1 + min_margin
+        )
+        inside_panel = rx0 > 0 and ry0 > 0 and rx1 < w and ry1 < h
+        small = region.sum() <= max_bubble_ratio * w * h
+        if not (encloses and inside_panel and small):
+            rest.append(line)
+            continue
+        for entry in found:
+            if entry[0][y0:y1, x0:x1].any() or (entry[0] & region).sum() > 0.5 * min(entry[0].sum(), region.sum()):
+                entry[2].append(line)
+                break
+        else:
+            found.append((region, color, [line]))
+    # Lines whose own ring failed (e.g. squeezed between other lines) but that sit inside
+    # a bubble found for a neighbour belong to that bubble.
+    leftover: list[TextLine] = []
+    for line in rest:
+        x0, y0, x1, y1 = line.rect
+        cx, cy = min(w - 1, max(0, (x0 + x1) // 2)), min(h - 1, max(0, (y0 + y1) // 2))
+        for region, _, group in found:
+            contours, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if any(cv2.pointPolygonTest(c, (float(cx), float(cy)), False) > 0 for c in contours):
+                group.append(line)
+                break
+        else:
+            leftover.append(line)
+    bubbles: list[Bubble] = []
+    for region, color, group in found:
+        bubbles.extend(_region_bubbles(region, color, group))
+    return bubbles, leftover
+
+
 def detect_bubbles(
     image_rgb: np.ndarray,
     lines: list[TextLine],
@@ -393,32 +531,11 @@ def detect_bubbles(
         if float(np.median(pixels)) < 215 or float(pixels.astype(np.float32).std(axis=0).mean()) > 14:
             free.extend(group)
             continue
-        contours, _ = cv2.findContours(component.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        filled = np.zeros(component.shape, dtype=np.uint8)
-        cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
-        x, y, bw, bh = cv2.boundingRect(filled)
-        kind = "box" if float(filled.sum()) / max(1, bw * bh) > 0.92 else "bubble"
         color = tuple(int(c) for c in np.median(pixels, axis=0))
+        bubbles.extend(_region_bubbles(component, color, group))  # type: ignore[arg-type]
 
-        groups = _cluster_lines(group)
-        for part, sub in zip(_split_region(filled.astype(bool), groups), groups):
-            part_u8 = part.astype(np.uint8)
-            part_contours, _ = cv2.findContours(part_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if not part_contours:
-                continue
-            biggest = max(part_contours, key=cv2.contourArea)
-            approx = cv2.approxPolyDP(biggest, 2.0, True).reshape(-1, 2).tolist()
-            px, py, pw, ph = cv2.boundingRect(part_u8)
-            bubbles.append(
-                Bubble(
-                    kind=kind,
-                    lines=sub,
-                    mask=part,
-                    fill_color=color,
-                    bbox=(int(px), int(py), int(pw), int(ph)),
-                    polygon=[[int(a), int(b)] for a, b in approx],
-                )
-            )
+    dark, free = _dark_bubbles(image_rgb, free, max_bubble_ratio)
+    bubbles.extend(dark)
 
     for line in free:
         x0, y0, x1, y1 = line.rect
