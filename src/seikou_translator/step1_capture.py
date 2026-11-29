@@ -17,6 +17,8 @@ from PIL import Image
 from seikou_translator.step2_panels import _save_rgb_array, list_image_files, process_chapter
 
 Region = tuple[int, int, int, int]  # (left, top, width, height)
+WHEEL_NOTCH = 120  # one mouse-wheel "click" in Windows wheel units
+MAX_NOTCHES = 40
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -55,6 +57,99 @@ def select_region_interactive() -> Region:
 
     region: Region = (left, top, width, height)
     print(f"Da chon vung: --region {left} {top} {width} {height}")
+    return region
+
+
+def _virtual_screen_bounds() -> Region:
+    """Return (left, top, width, height) covering all monitors (physical pixels)."""
+    if sys.platform == "win32":
+        try:
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            left, top = int(metrics(76)), int(metrics(77))  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+            width, height = int(metrics(78)), int(metrics(79))  # SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+            if width > 0 and height > 0:
+                return (left, top, width, height)
+        except Exception:
+            pass
+    import pyautogui
+
+    width, height = pyautogui.size()
+    return (0, 0, int(width), int(height))
+
+
+def select_region_drag() -> Region:
+    """Pick a capture region by click-dragging a rectangle on a dimmed full-screen overlay."""
+    enable_windows_dpi_awareness()
+    import tkinter as tk
+
+    vleft, vtop, vwidth, vheight = _virtual_screen_bounds()
+    print("Keo chuot de chon vung doc truyen (nhan Esc de huy)...")
+
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.geometry(f"{vwidth}x{vheight}{vleft:+d}{vtop:+d}")
+    root.attributes("-topmost", True)
+    root.attributes("-alpha", 0.3)
+    root.configure(bg="black", cursor="crosshair")
+
+    canvas = tk.Canvas(root, bg="black", highlightthickness=0, cursor="crosshair")
+    canvas.pack(fill="both", expand=True)
+    canvas.create_text(
+        vwidth // 2,
+        40,
+        text="Keo chuot de chon khung truyen  -  Esc de huy",
+        fill="white",
+        font=("Segoe UI", 20, "bold"),
+    )
+
+    state: dict[str, Any] = {"start": None, "rect": None, "result": None}
+
+    def on_press(event: Any) -> None:
+        state["start"] = (event.x_root, event.y_root, event.x, event.y)
+        if state["rect"] is not None:
+            canvas.delete(state["rect"])
+        state["rect"] = canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline="red", width=3, fill="white"
+        )
+
+    def on_drag(event: Any) -> None:
+        if state["start"] is None or state["rect"] is None:
+            return
+        _, _, cx, cy = state["start"]
+        canvas.coords(state["rect"], cx, cy, event.x, event.y)
+
+    def on_release(event: Any) -> None:
+        if state["start"] is None:
+            return
+        x1, y1, _, _ = state["start"]
+        x2, y2 = event.x_root, event.y_root
+        left, top = min(x1, x2), min(y1, y2)
+        width, height = abs(x2 - x1), abs(y2 - y1)
+        if width < 10 or height < 10:
+            # Too small (probably a stray click) - let the user try again.
+            state["start"] = None
+            return
+        state["result"] = (int(left), int(top), int(width), int(height))
+        root.destroy()
+
+    def on_cancel(_event: Any = None) -> None:
+        root.destroy()
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    root.bind("<Escape>", on_cancel)
+    root.after(50, root.focus_force)
+    root.mainloop()
+
+    region = state["result"]
+    if region is None:
+        raise KeyboardInterrupt("Da huy chon vung.")
+
+    left, top, width, height = region
+    print(f"Da chon vung: --region {left} {top} {width} {height}")
+    # Give the overlay time to disappear before the first screenshot.
+    time.sleep(0.3)
     return region
 
 
@@ -160,10 +255,17 @@ def find_vertical_overlap(
     ]
     candidates = [item for item in candidates if item[0] >= 3.0]
     candidates.sort(key=lambda item: item[0], reverse=True)
+    # Also try textured bands near the top of curr_img, so small overlaps are still found.
+    top_limit = max(1, int(curr_h * 0.35) - band_h + 1)
+    top_candidates = [item for item in candidates if item[1] < top_limit]
+    chosen: list[int] = []
+    for _, y in candidates[:5] + top_candidates[:4]:
+        if y not in chosen:
+            chosen.append(y)
 
     best_overlap = 0
     best_mae = float("inf")
-    for _, template_y in candidates[:5]:
+    for template_y in chosen:
         template = curr_gray[template_y : template_y + band_h]
         result = cv2.matchTemplate(prev_gray, template, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(result)
@@ -231,18 +333,31 @@ def _make_default_scroll_fn(
     region: Region,
     scroll_method: str,
     scroll_amount: int,
-) -> tuple[Callable[[], None], type[BaseException]]:
-    """Create a scroller backed by pyautogui and return its failsafe exception type."""
+) -> tuple[Callable[..., None], type[BaseException]]:
+    """Create a scroller backed by pyautogui and return its failsafe exception type.
+
+    The returned function accepts an optional ``amount`` to override the wheel amount
+    (used by adaptive scrolling).
+    """
     import pyautogui
 
     pyautogui.FAILSAFE = True
+    # pyautogui sleeps 0.1s after every call by default - that adds up quickly.
+    pyautogui.PAUSE = 0
     cx = region[0] + region[2] // 2
     cy = region[1] + region[3] // 2
 
-    def _scroll() -> None:
+    def _scroll(amount: int | None = None) -> None:
         pyautogui.moveTo(cx, cy)
         if scroll_method == "wheel":
-            pyautogui.scroll(-abs(scroll_amount))
+            # Many pages/apps only honour ONE notch per wheel event (and some ignore
+            # huge deltas entirely), so send the amount as a burst of single notches.
+            total = abs(int(amount if amount is not None else scroll_amount))
+            notches = max(1, round(total / WHEEL_NOTCH))
+            for i in range(notches):
+                pyautogui.scroll(-WHEEL_NOTCH)
+                if i + 1 < notches:
+                    time.sleep(0.015)
         elif scroll_method == "pagedown":
             pyautogui.press("pagedown")
         elif scroll_method == "down":
@@ -251,6 +366,16 @@ def _make_default_scroll_fn(
             raise ValueError(f"Unsupported scroll_method: {scroll_method}")
 
     return _scroll, pyautogui.FailSafeException
+
+
+def _esc_pressed() -> bool:
+    """Return True if Esc is currently held down (works even when the console is not focused)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
+    except Exception:
+        return False
 
 
 def _write_trimmed_outputs(
@@ -317,23 +442,106 @@ def reprocess_captured_dir(
     )
 
 
+def load_end_marker(path: Path) -> np.ndarray:
+    """Load an end-of-chapter marker screenshot as an RGB array (edges auto-trimmed)."""
+    with Image.open(path) as img:
+        return trim_marker_edges(np.asarray(img.convert("RGB"), dtype=np.uint8))
+
+
+def trim_marker_edges(marker: np.ndarray, tol: int = 6, min_bg_ratio: float = 0.85) -> np.ndarray:
+    """Strip border rows/cols that don't belong to the bar's own background.
+
+    A hand-cropped screenshot usually catches a sliver of whatever surrounds the bar
+    (end of the last panel, page edge, next card). That context differs per chapter
+    and would spoil template matching, so keep only the bar itself.
+    """
+    h, w = marker.shape[:2]
+    if h < 10 or w < 10:
+        return marker
+    bg = np.median(marker.reshape(-1, 3), axis=0)
+    is_bg = np.all(np.abs(marker.astype(np.int16) - bg.astype(np.int16)) <= tol, axis=2)
+    row_ok = is_bg.mean(axis=1) >= min_bg_ratio
+    col_ok = is_bg.mean(axis=0) >= min_bg_ratio
+    top, bottom, left, right = 0, h, 0, w
+    while top < bottom - 1 and not row_ok[top]:
+        top += 1
+    while bottom - 1 > top and not row_ok[bottom - 1]:
+        bottom -= 1
+    while left < right - 1 and not col_ok[left]:
+        left += 1
+    while right - 1 > left and not col_ok[right - 1]:
+        right -= 1
+    # Small inset to drop anti-aliased transition pixels.
+    top, left = min(top + 2, bottom - 1), min(left + 2, right - 1)
+    bottom, right = max(bottom - 2, top + 1), max(right - 2, left + 1)
+    trimmed = marker[top:bottom, left:right]
+    if trimmed.shape[0] < h * 0.4 or trimmed.shape[1] < w * 0.4:
+        return marker  # trimming went wrong; fall back to the full image
+    return trimmed
+
+
+def find_end_marker(
+    frame: np.ndarray,
+    marker: np.ndarray,
+    threshold: float = 0.8,
+    scales: tuple[float, ...] = tuple(round(0.5 + 0.05 * i, 2) for i in range(23)),
+) -> int | None:
+    """Return the y of the marker's top edge in frame (RGB), or None if not found.
+
+    Matching is done on half-resolution grayscale at several scales, so the marker
+    still matches when the browser zoom / window width differs a bit.
+    """
+    work = 0.5
+    frame_gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+    frame_gray = cv2.resize(frame_gray, None, fx=work, fy=work, interpolation=cv2.INTER_AREA)
+    marker_gray = cv2.cvtColor(marker, cv2.COLOR_RGB2GRAY)
+    fh, fw = frame_gray.shape[:2]
+    best: tuple[float, int] | None = None
+    for scale in scales:
+        f = scale * work
+        tmpl = cv2.resize(marker_gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        th, tw = tmpl.shape[:2]
+        if th < 8 or tw < 8 or th > fh or tw > fw:
+            continue
+        if float(np.std(tmpl)) < 2.0:
+            continue
+        result = cv2.matchTemplate(frame_gray, tmpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if max_val >= threshold and (best is None or max_val > best[0]):
+            best = (float(max_val), int(max_loc[1] / work))
+    return None if best is None else best[1]
+
+
 def capture_scrolling_region(
     region: Region,
     output_dir: Path,
     scroll_method: str = "wheel",
     scroll_amount: int = 1200,
-    interval: float = 0.6,
+    interval: float = 0.15,
     delay: float = 3.0,
-    max_frames: int = 200,
+    max_frames: int = 500,
     stop_threshold: float = 1.5,
-    stop_repeats: int = 2,
+    stop_repeats: int = 4,
     keep_raw: bool = False,
     image_format: str = "png",
     grab_fn: Callable[[Region], np.ndarray] | None = None,
-    scroll_fn: Callable[[], None] | None = None,
+    scroll_fn: Callable[..., None] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    max_wait: float = 1.5,
+    warmup_frames: int = 3,
+    target_advance: float = 0.75,
+    adaptive: bool | None = None,
+    stop_check: Callable[[], bool] | None = None,
+    log_fn: Callable[[str], None] | None = print,
+    end_marker: np.ndarray | None = None,
+    retry_wait: float = 0.7,
 ) -> dict[str, Any]:
-    """Auto-scroll and capture a screen region until the end of the chapter."""
+    """Auto-scroll and capture a screen region until the end of the chapter.
+
+    Slices are trimmed and written to disk as they are captured, so memory stays flat
+    regardless of chapter length. Only the first ``warmup_frames`` frames are buffered
+    (to detect frozen title bars) before streaming starts.
+    """
     if scroll_method not in {"wheel", "pagedown", "down"}:
         raise ValueError(f"Unsupported scroll_method: {scroll_method}")
 
@@ -350,58 +558,253 @@ def capture_scrolling_region(
         enable_windows_dpi_awareness()
         scroll_fn, failsafe_exc = _make_default_scroll_fn(region, scroll_method, scroll_amount)
         interrupt_types = (KeyboardInterrupt, failsafe_exc)
+        if adaptive is None:
+            adaptive = scroll_method == "wheel"
+        if stop_check is None:
+            stop_check = _esc_pressed
+    adaptive = bool(adaptive)
+    if stop_check is None:
+        stop_check = lambda: False  # noqa: E731
 
     if sleep_fn is None:
         sleep_fn = time.sleep
 
+    def log(msg: str) -> None:
+        if log_fn is not None:
+            log_fn(msg)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir = output_dir / "raw_frames"
+    if keep_raw:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # Write images on a background thread so encoding never blocks scrolling.
+    from concurrent.futures import ThreadPoolExecutor
+
+    writer = ThreadPoolExecutor(max_workers=2)
+    pending: list[Any] = []
+
+    def save_async(array: np.ndarray, path: Path) -> None:
+        pending.append(writer.submit(_save_rgb_array, array, path, ext))
+        # Drop finished futures (re-raising any write error).
+        still: list[Any] = []
+        for fut in pending:
+            if fut.done():
+                fut.result()
+            else:
+                still.append(fut)
+        pending[:] = still
+
+    saved_files: list[str] = []
+    overlaps: list[int] = []
+    static_crop: tuple[int, int] = (0, 0)
+    warmup: list[np.ndarray] = []
+    streaming = False
+    prev_cropped: np.ndarray | None = None
+    captured = 0
+    # Adaptive mode starts with a single notch and measures how far one notch moves.
+    current_amount = WHEEL_NOTCH if adaptive else int(scroll_amount)
+
+    # The newest slice is held back one step, so it can still be trimmed if the
+    # end-of-chapter marker turns out to start inside it.
+    held: list[Any] = []  # [array, filename] or empty
+    stream = {"total": 0, "frame_top": 0}  # rows emitted so far; global row of prev frame top
+
+    def flush_held() -> None:
+        if held:
+            array, filename = held
+            if array.shape[0] > 0:
+                save_async(np.ascontiguousarray(array), output_dir / filename)
+            held.clear()
+
+    def emit(cropped: np.ndarray, cut_at: int | None = None) -> int:
+        """Trim against the previous slice and save; return measured overlap (or -1 for first).
+
+        ``cut_at`` (row in ``cropped``) ends the chapter there: everything below it,
+        including rows already emitted from earlier frames, is dropped.
+        """
+        nonlocal prev_cropped
+        overlap = -1
+        start = 0
+        frame_top = 0
+        if prev_cropped is not None:
+            overlap = find_vertical_overlap(prev_cropped, cropped)
+            overlaps.append(overlap)
+            start = overlap
+            frame_top = stream["frame_top"] + prev_cropped.shape[0] - overlap
+        prev_cropped = cropped
+        stream["frame_top"] = frame_top
+
+        if cut_at is not None:
+            end_global = frame_top + max(0, cut_at)
+            excess = stream["total"] - end_global
+            if excess > 0 and held:
+                keep = max(0, held[0].shape[0] - excess)
+                stream["total"] -= held[0].shape[0] - keep
+                if keep == 0:
+                    saved_files.remove(held[1])
+                    held.clear()
+                else:
+                    held[0] = held[0][:keep]
+            end = max(0, min(cut_at, cropped.shape[0]))
+        else:
+            end = cropped.shape[0]
+
+        if start < end:
+            flush_held()
+            filename = f"{len(saved_files) + 1:04d}.{ext}"
+            held[:] = [cropped[start:end], filename]
+            saved_files.append(filename)
+            stream["total"] += end - start
+        return overlap
+
+    def crop(frame: np.ndarray) -> np.ndarray:
+        top, bot = static_crop
+        return frame[top : frame.shape[0] - bot] if (top or bot) else frame
+
+    def start_streaming() -> list[int]:
+        nonlocal streaming, static_crop
+        streaming = True
+        _, static_crop = crop_static_vertical_margins(warmup)
+        if static_crop != (0, 0):
+            log(f"  Cat thanh co dinh: tren={static_crop[0]}px, duoi={static_crop[1]}px")
+        measured = [emit(crop(f)) for f in warmup]
+        warmup.clear()
+        return measured
+
+    def adapt(overlap: int, height: int) -> None:
+        nonlocal current_amount
+        if not adaptive or overlap < 0:
+            return
+        notches = max(1, round(current_amount / WHEEL_NOTCH))
+        if overlap == 0:
+            # No match -> we may have jumped too far; scroll less next time.
+            current_amount = max(1, notches // 2) * WHEEL_NOTCH
+            return
+        advance = height - overlap
+        if advance <= 0:
+            return
+        px_per_notch = advance / notches
+        wanted = int((target_advance * height) // px_per_notch)
+        # Grow at most 2x per step so one bad measurement cannot cause a huge jump.
+        wanted = max(1, min(wanted, notches * 2, MAX_NOTCHES))
+        current_amount = wanted * WHEEL_NOTCH
+
+    def wait_until_settled() -> np.ndarray:
+        """Wait for smooth-scroll/lazy-load to settle; return the settled frame."""
+        if interval > 0:
+            sleep_fn(interval)
+        waited = max(0.0, interval)
+        prev = grab_fn(region)
+        while waited < max_wait:
+            sleep_fn(0.08)
+            waited += 0.08
+            cur = grab_fn(region)
+            if frames_are_similar(prev, cur, threshold=stop_threshold):
+                return cur
+            prev = cur
+        return prev
+
     if delay > 0:
         sleep_fn(delay)
 
-    frames: list[np.ndarray] = []
+    last_frame: np.ndarray | None = None
     unchanged_count = 0
+    # With an end marker we know exactly where the chapter ends, so be extra patient
+    # about frames that look unchanged (long blank gaps, images still loading).
+    patience = max(stop_repeats, 8) if end_marker is not None else stop_repeats
+    stopped_by_user = False
+    t0 = time.monotonic()
 
     try:
-        for _ in range(max_frames):
-            frame = grab_fn(region)
-            if frames and frames_are_similar(frames[-1], frame, threshold=stop_threshold):
+        frame = grab_fn(region)
+        while True:
+            if last_frame is not None and frames_are_similar(last_frame, frame, threshold=stop_threshold):
                 unchanged_count += 1
-                if unchanged_count >= stop_repeats:
+                if unchanged_count >= patience:
+                    log("  Trang khong cuon them nua -> coi nhu het chap.")
                     break
+                log(f"  Trang chua doi, thu cuon lai ({unchanged_count}/{patience})...")
+                if retry_wait > 0:
+                    sleep_fn(retry_wait)
             else:
                 unchanged_count = 0
-                frames.append(frame)
+                captured += 1
+                last_frame = frame
+                if keep_raw:
+                    save_async(frame.copy(), raw_dir / f"frame_{captured:04d}.{ext}")
 
-            if len(frames) >= max_frames:
+                marker_y = find_end_marker(frame, end_marker) if end_marker is not None else None
+                if marker_y is not None:
+                    if not streaming:
+                        start_streaming()
+                    emit(crop(frame), cut_at=marker_y - static_crop[0])
+                    log(f"  Thay thanh cuoi chap (y={marker_y}) -> dung. Da luu {len(saved_files)} anh.")
+                    break
+
+                if not streaming:
+                    if adaptive and warmup:
+                        adapt(find_vertical_overlap(warmup[-1], frame), frame.shape[0])
+                    warmup.append(frame)
+                    if len(warmup) >= warmup_frames:
+                        start_streaming()
+                else:
+                    cropped = crop(frame)
+                    ov = emit(cropped)
+                    adapt(ov, cropped.shape[0])
+
+                log(
+                    f"  Khung {captured:3d} | da luu {len(saved_files):3d} anh"
+                    + (f" | cuon {current_amount // WHEEL_NOTCH} nac" if adaptive else "")
+                )
+
+            if captured >= max_frames:
+                log(f"  Dat gioi han {max_frames} khung, dung lai.")
+                break
+            if stop_check():
+                stopped_by_user = True
                 break
 
-            scroll_fn()
-            if interval > 0:
-                sleep_fn(interval)
+            if adaptive:
+                scroll_fn(current_amount)
+            else:
+                scroll_fn()
+            frame = wait_until_settled()
+            if stop_check():
+                stopped_by_user = True
+                break
     except interrupt_types:
-        pass
+        stopped_by_user = True
 
-    if not frames:
+    if stopped_by_user:
+        log("  Nguoi dung da dung chup.")
+
+    if not streaming and warmup:
+        start_streaming()
+    flush_held()
+
+    for fut in pending:
+        fut.result()
+    writer.shutdown(wait=True)
+
+    if captured == 0:
         raise RuntimeError("No frames were captured.")
 
-    if keep_raw:
-        raw_dir = output_dir / "raw_frames"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        for idx, raw_frame in enumerate(frames, start=1):
-            _save_rgb_array(raw_frame, raw_dir / f"frame_{idx:04d}.{ext}", ext)
-
-    cropped_frames, static_crop = crop_static_vertical_margins(frames)
-    trimmed_slices, overlaps = trim_overlapping_frames(cropped_frames)
-
-    return _write_trimmed_outputs(
-        trimmed_slices=trimmed_slices,
-        overlaps=overlaps,
-        static_crop=static_crop,
-        captured_frames=len(frames),
-        output_dir=output_dir,
-        ext=ext,
-        region=list(region),
-        scroll_method=scroll_method,
+    manifest: dict[str, Any] = {
+        "region": list(region),
+        "captured_frames": captured,
+        "saved_slices": len(saved_files),
+        "static_crop": {"top": static_crop[0], "bottom": static_crop[1]},
+        "overlaps": overlaps,
+        "scroll_method": scroll_method,
+        "files": saved_files,
+    }
+    (output_dir / "capture.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False),
+        encoding="utf-8",
     )
+    log(f"  Thoi gian chup: {time.monotonic() - t0:.1f}s")
+    return manifest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -438,8 +841,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--interval",
         type=float,
-        default=0.6,
-        help="Seconds to wait after scrolling before taking the next screenshot.",
+        default=0.15,
+        help="Minimum seconds to wait after scrolling (then waits until the screen stops moving).",
+    )
+    parser.add_argument(
+        "--max-wait",
+        type=float,
+        default=1.5,
+        help="Maximum seconds to wait for the page to settle after each scroll.",
+    )
+    parser.add_argument(
+        "--no-adaptive",
+        action="store_true",
+        help="Disable auto-tuning of the wheel scroll amount.",
     )
     parser.add_argument(
         "--delay",
@@ -450,14 +864,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-frames",
         type=int,
-        default=200,
+        default=500,
         help="Maximum number of unique frames to capture.",
     )
     parser.add_argument(
         "--stop-repeats",
         type=int,
-        default=2,
-        help="Stop after this many consecutive unchanged frames.",
+        default=4,
+        help="Stop after this many consecutive unchanged frames (retries scrolling in between).",
+    )
+    parser.add_argument(
+        "--end-marker",
+        type=Path,
+        default=None,
+        metavar="IMAGE",
+        help="Screenshot of the end-of-chapter bar; capture stops (and cuts) when it appears.",
     )
     parser.add_argument(
         "--keep-raw",
@@ -489,6 +910,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("output/step2_panels"),
         help="Output directory for Step 2 panels when --run-step2 is set.",
     )
+    parser.add_argument(
+        "--select-mode",
+        choices=["drag", "cursor"],
+        default="drag",
+        help="How to pick the region when --region is omitted: 'drag' a rectangle on screen, "
+        "or 'cursor' (hover two corners and press Enter).",
+    )
     return parser
 
 
@@ -509,16 +937,33 @@ def main(argv: list[str] | None = None) -> int:
             f"{manifest['saved_slices']} trimmed slices saved to {args.output}"
         )
     else:
-        region: Region = (
-            tuple(args.region)  # type: ignore[assignment]
-            if args.region is not None
-            else select_region_interactive()
-        )
+        region: Region
+        if args.region is not None:
+            region = tuple(args.region)  # type: ignore[assignment]
+        elif args.select_mode == "drag":
+            try:
+                region = select_region_drag()
+            except KeyboardInterrupt:
+                print("Da huy chon vung.")
+                return 1
+            except Exception as exc:  # e.g. tkinter unavailable
+                print(f"Khong mo duoc cua so keo chon ({exc}); chuyen sang che do dua chuot.")
+                region = select_region_interactive()
+        else:
+            region = select_region_interactive()
+
+        end_marker = None
+        if args.end_marker is not None:
+            if args.end_marker.exists():
+                end_marker = load_end_marker(args.end_marker)
+                print(f"Dung khi thay thanh cuoi chap: {args.end_marker}")
+            else:
+                print(f"[!] Khong tim thay {args.end_marker}, bo qua nhan dien cuoi chap.")
 
         if args.delay > 0:
             print(
                 f"Bat dau chup sau {args.delay:.1f}s... "
-                "(Di chuyen chuot ve goc tren-trai (0,0) hoac Ctrl+C de dung som)"
+                "(Nhan giu Esc, hoac dua chuot ve goc tren-trai (0,0) de dung som)"
             )
 
         manifest = capture_scrolling_region(
@@ -527,9 +972,12 @@ def main(argv: list[str] | None = None) -> int:
             scroll_method=args.scroll_method,
             scroll_amount=args.scroll_amount,
             interval=args.interval,
+            max_wait=args.max_wait,
+            adaptive=False if args.no_adaptive else None,
             delay=args.delay,
             max_frames=args.max_frames,
             stop_repeats=args.stop_repeats,
+            end_marker=end_marker,
             keep_raw=args.keep_raw,
             image_format=args.image_format,
         )

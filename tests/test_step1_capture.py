@@ -189,3 +189,66 @@ def test_high_overlap_92_percent() -> None:
     overlap = find_vertical_overlap(prev_img, curr_img)
     assert overlap == 460
 
+
+
+def test_capture_streams_slices_and_adapts_scroll(tmp_path: Path) -> None:
+    """Adaptive wheel scrolling should grow the step and still reconstruct the page exactly."""
+    width, win_h = 240, 200
+    strip = _make_rich_strip(3000, width, seed=77)
+    state = {"y": 0, "amounts": []}
+
+    def fake_grab(_region: Region) -> np.ndarray:
+        return strip[state["y"] : state["y"] + win_h].copy()
+
+    def fake_scroll(amount: int) -> None:
+        state["amounts"].append(amount)
+        # 1 wheel unit == 0.25px; page stops at the bottom.
+        state["y"] = min(len(strip) - win_h, state["y"] + amount // 4)
+
+    out_dir = tmp_path / "cap"
+    manifest = capture_scrolling_region(
+        region=(0, 0, width, win_h),
+        output_dir=out_dir,
+        interval=0.0,
+        delay=0.0,
+        grab_fn=fake_grab,
+        scroll_fn=fake_scroll,
+        sleep_fn=lambda _t: None,
+        adaptive=True,
+        log_fn=None,
+    )
+
+    assert state["amounts"][-1] > state["amounts"][0] * 2
+    slices = [np.asarray(cv2.cvtColor(cv2.imread(str(out_dir / f)), cv2.COLOR_BGR2RGB)) for f in manifest["files"]]
+    assert np.array_equal(np.concatenate(slices, axis=0), strip)
+
+
+def test_capture_stops_and_cuts_at_end_marker(tmp_path: Path) -> None:
+    width, win_h = 240, 200
+    content = _make_rich_strip(900, width, seed=5)
+    marker = np.full((60, width, 3), 243, dtype=np.uint8)
+    cv2.putText(marker, "END BAR", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (30, 30, 30), 2)
+    comments = _make_rich_strip(1500, width, seed=6)
+    page = np.concatenate([content, marker, comments], axis=0)
+    state = {"y": 0}
+
+    def fake_grab(_region: Region) -> np.ndarray:
+        return page[state["y"] : state["y"] + win_h].copy()
+
+    def fake_scroll() -> None:
+        state["y"] = min(len(page) - win_h, state["y"] + 120)
+
+    out_dir = tmp_path / "cap"
+    manifest = capture_scrolling_region(
+        region=(0, 0, width, win_h),
+        output_dir=out_dir,
+        interval=0.0,
+        delay=0.0,
+        grab_fn=fake_grab,
+        scroll_fn=fake_scroll,
+        sleep_fn=lambda _t: None,
+        log_fn=None,
+        end_marker=marker,
+    )
+    slices = [cv2.cvtColor(cv2.imread(str(out_dir / f)), cv2.COLOR_BGR2RGB) for f in manifest["files"]]
+    assert np.array_equal(np.concatenate(slices, axis=0), content)

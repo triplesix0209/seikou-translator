@@ -203,6 +203,8 @@ def _save_rgb_array(array: np.ndarray, path: Path, image_format: str) -> None:
     save_kwargs: dict[str, Any] = {}
     if fmt in {"JPEG", "WEBP"}:
         save_kwargs["quality"] = 95
+    elif fmt == "PNG":
+        save_kwargs["compress_level"] = 1  # much faster, slightly larger files
     img.save(path, format=fmt, **save_kwargs)
 
 

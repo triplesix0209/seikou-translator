@@ -11,6 +11,10 @@ python -m venv .venv
 .venv\Scripts\pip.exe install -r requirements.txt
 ```
 
+## Chạy nhanh toàn bộ pipeline (khuyên dùng)
+
+Nhấp đúp `run.bat`, nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Ảnh chụp lưu ở `input/<tên>`, panel lưu ở `output/<tên>`. Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
 Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đó chạy:
@@ -25,9 +29,13 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 ### Tùy chọn chính của Bước 1
 
 - `--region LEFT TOP WIDTH HEIGHT`: Truyền thẳng tọa độ vùng chụp (bỏ qua bước chọn bằng chuột).
+- `--end-marker ẢNH`: Ảnh chụp thanh cuối chap (vd thanh 点赞/已收藏 của Tencent). Thấy thanh này thì dừng và cắt bỏ mọi thứ bên dưới. `run.bat` tự dùng `assets/end_marker.png` nếu có.
+- `--max-wait 1.5`: Thời gian tối đa chờ trang đứng yên sau mỗi lần cuộn. `--no-adaptive`: tắt tự canh độ cuộn.
+- Ảnh được ghi ra đĩa ngay trong lúc chụp. Nhấn giữ `Esc` để dừng sớm.
+- `--select-mode drag|cursor` (mặc định `drag`): `drag` = kéo chuột vẽ khung trên màn hình (Esc để hủy); `cursor` = cách cũ, đưa chuột tới 2 góc rồi nhấn Enter.
 - `--scroll-method wheel|pagedown|down` (mặc định `wheel`): Cách cuộn trang.
 - `--scroll-amount 1200`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
-- `--interval 0.6`: Thời gian chờ (giây) sau mỗi lần cuộn để ảnh kịp tải/hết hiệu ứng trôi.
+- `--interval 0.15`: Thời gian chờ tối thiểu sau mỗi lần cuộn (sau đó tự chờ tới khi màn hình đứng yên).
 - `--delay 3.0`: Thời gian đếm ngược (giây) trước khi bắt đầu chụp.
 - `--keep-raw`: Lưu thêm các ảnh chụp gốc chưa cắt phần trùng vào `raw_frames/`.
 - `--reprocess THƯ_MỤC`: Chạy lại bước tự động cắt thanh tiêu đề cố định + cắt phần chồng lấn trên thư mục ảnh đã chụp sẵn (không cần chụp lại).
