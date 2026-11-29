@@ -189,3 +189,37 @@ def test_per_panel_font_and_overrides_with_line_spacing(tmp_path: Path) -> None:
     assert report["line_spacing"] == 1.3
     saved = load_overrides(chap / "step5" / "overrides.json")
     assert saved["p001_b01"].line_spacing == 1.5
+
+
+def test_review_edits_are_saved_back_to_step4(tmp_path: Path, monkeypatch) -> None:
+    """Translations edited in the Step 5 window go back into step4/translations.json + script.txt."""
+    import seikou_translator.step5_typeset as step5
+
+    img, entry = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    Image.fromarray(img).save(chap / "step3" / "panel_001.png")
+    doc = {"panels": [{"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]}]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    def fake_review(jobs, style, overrides, **_kw):
+        jobs[0].entries[0]["translation"] = "  Bản dịch đã sửa  \n"
+        return True
+
+    monkeypatch.setattr(step5, "review_layout_gui", fake_review)
+    assert main([str(chap / "step4"), "--font", FONT, "--review"]) == 0
+
+    saved = json.loads((chap / "step4" / "translations.json").read_text(encoding="utf-8"))
+    assert saved["panels"][0]["bubbles"][0]["translation"] == "Bản dịch đã sửa"
+    assert "Bản dịch đã sửa" in (chap / "step4" / "script.txt").read_text(encoding="utf-8")
+
+    # Cancelling the window must not touch translations.json.
+    def cancel_review(jobs, style, overrides, **_kw):
+        jobs[0].entries[0]["translation"] = "should not be saved"
+        return False
+
+    monkeypatch.setattr(step5, "review_layout_gui", cancel_review)
+    assert main([str(chap / "step4"), "--font", FONT, "--review"]) == 1
+    saved = json.loads((chap / "step4" / "translations.json").read_text(encoding="utf-8"))
+    assert saved["panels"][0]["bubbles"][0]["translation"] == "Bản dịch đã sửa"

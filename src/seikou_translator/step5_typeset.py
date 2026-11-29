@@ -349,6 +349,25 @@ def translated_entries(panel: dict[str, Any]) -> list[Entry]:
     ]
 
 
+def translation_snapshot(doc: dict[str, Any]) -> dict[str, str]:
+    """Map region id -> translation, to tell which texts were edited in the review window."""
+    return {
+        str(b.get("id")): str(b.get("translation", ""))
+        for p in doc.get("panels", []) for b in p.get("bubbles", [])
+    }
+
+
+def save_translations(doc: dict[str, Any], step4_dir: Path) -> None:
+    """Write edited translations back to Step 4 (translations.json + script.txt)."""
+    from seikou_translator.step4_translate import write_outputs as write_step4
+
+    for panel in doc.get("panels", []):
+        for b in panel.get("bubbles", []):
+            if isinstance(b.get("translation"), str):
+                b["translation"] = b["translation"].strip()
+    write_step4(doc, step4_dir)
+
+
 def load_overrides(path: Path) -> dict[str, Override]:
     if not path.exists():
         return {}
@@ -527,7 +546,20 @@ def review_layout_gui(
     tk.Button(font_row, text="Browse...", command=browse_font, font=("Segoe UI", 8)).pack(side="left", before=use_global_btn)
 
     info = tk.Label(right, bg="#222", fg="#fff", font=("Segoe UI", 11), anchor="nw", justify="left", wraplength=360)
-    info.pack(side="top", fill="both", expand=True, padx=8, pady=8)
+    info.pack(side="top", fill="x", padx=8, pady=(8, 4))
+
+    # ---- edit the translation of the selected text ----
+    edit_box = tk.Frame(right, bg="#222")
+    edit_box.pack(side="top", fill="x", padx=8)
+    source_label = tk.Label(edit_box, bg="#222", fg="#9ad", font=("Segoe UI", 10), anchor="w",
+                            justify="left", wraplength=360)
+    source_label.pack(fill="x")
+    tk.Label(edit_box, text="Translation (type to edit, Esc = done):", bg="#222", fg="#ddd",
+             font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(4, 0))
+    text_edit = tk.Text(edit_box, height=6, wrap="word", font=("Segoe UI", 11), undo=True,
+                        bg="#111", fg="#fff", insertbackground="#fff", relief="flat")
+    text_edit.pack(fill="x", pady=2)
+    tk.Frame(right, bg="#222").pack(side="top", fill="both", expand=True)  # spacer
     footer = tk.Frame(right, bg="#222")
     footer.pack(side="bottom", fill="x", padx=8, pady=8)
 
@@ -585,12 +617,50 @@ def review_layout_gui(
                 + (f"{ov.line_spacing:.2f}  (this text, [ / ] to change)" if ov.line_spacing is not None
                    else f"{float(style.get('line_spacing', DEFAULT_LINE_SPACING)):.2f}  (global, [ / ] for this text)"),
                 f"Offset: dx={ov.dx}, dy={ov.dy}",
-                "",
-                sel.get("translation", ""),
             ]
         else:
-            lines.append("Click a text block to adjust it.")
+            lines.append("Click a text block to adjust or edit it.")
         info.configure(text="\n".join(lines))
+        load_editor(sel)
+
+    def load_editor(sel: Entry | None) -> None:
+        """Show the selected text in the editor (only when the selection changes)."""
+        sid = sel["id"] if sel is not None else None
+        if state.get("edit_id") == sid:
+            return
+        state["edit_id"] = sid
+        text_edit.configure(state="normal")
+        text_edit.delete("1.0", "end")
+        if sel is None:
+            source_label.configure(text="")
+            text_edit.configure(state="disabled")
+            return
+        source_label.configure(text=f"Original: {sel.get('text', '')}")
+        text_edit.insert("1.0", str(sel.get("translation", "")))
+        text_edit.edit_reset()
+
+    def on_text_edited(_e: Any = None) -> None:
+        sid = state.get("edit_id")
+        entry = next((e for e in page().entries if e["id"] == sid), None)
+        if entry is None:
+            return
+        new_text = text_edit.get("1.0", "end-1c")
+        if new_text == entry.get("translation", ""):
+            return
+        entry["translation"] = new_text
+        # Re-render shortly after typing stops, not on every key.
+        if state.get("render_job"):
+            root.after_cancel(state["render_job"])
+        state["render_job"] = root.after(250, lambda: (state.update(render_job=None), render()))
+
+    def leave_editor(_e: Any = None) -> str:
+        canvas.focus_set()
+        return "break"  # Esc in the editor = done typing, not "cancel everything"
+
+    text_edit.bind("<KeyRelease>", on_text_edited)
+    text_edit.bind("<<Paste>>", lambda _e: root.after(1, on_text_edited))
+    text_edit.bind("<<Cut>>", lambda _e: root.after(1, on_text_edited))
+    text_edit.bind("<Escape>", leave_editor)
 
     def hit(event: Any) -> str | None:
         x = (canvas.canvasx(event.x) - state.get("ox", 0)) / state["scale"]
@@ -659,6 +729,7 @@ def review_layout_gui(
         render()
 
     def finish(_e: Any = None) -> None:
+        on_text_edited()  # keep what was typed right before Ctrl+S
         state["ok"] = True
         root.destroy()
 
@@ -669,8 +740,8 @@ def review_layout_gui(
     canvas.bind("<Control-MouseWheel>", lambda e: change_size(1 if e.delta > 0 else -1))
     def shortcut(action: Callable[[], None]) -> Callable[[Any], None]:
         def _handler(_e: Any) -> None:
-            if isinstance(root.focus_get(), (tk.Entry, ttk.Entry, ttk.Combobox)):
-                return  # typing in the font box
+            if isinstance(root.focus_get(), (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text, tk.Spinbox)):
+                return  # typing in the font box / translation editor
             action()
 
         return _handler
@@ -821,9 +892,14 @@ def main(argv: list[str] | None = None) -> int:
     overrides = load_overrides(overrides_path)
     if args.review:
         print("Adjust the text layout in the review window...")
+        before = translation_snapshot(doc)
         if not review_layout_gui(jobs, style, overrides):
             print("Review cancelled - nothing was written.")
             return 1
+        edited = [k for k, v in translation_snapshot(doc).items() if before.get(k) != v]
+        if edited:
+            save_translations(doc, step4_dir)
+            print(f"Saved {len(edited)} edited translations to {translations} ({', '.join(edited)})")
     output_dir.mkdir(parents=True, exist_ok=True)
     save_overrides(overrides_path, overrides)
     save_style(style_path, style)
