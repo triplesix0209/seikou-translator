@@ -321,7 +321,7 @@ def capture_scrolling_region(
     region: Region,
     output_dir: Path,
     scroll_method: str = "wheel",
-    scroll_amount: int = 600,
+    scroll_amount: int = 1200,
     interval: float = 0.6,
     delay: float = 3.0,
     max_frames: int = 200,
@@ -432,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scroll-amount",
         type=int,
-        default=600,
+        default=1200,
         help="Scroll wheel clicks (or key presses for 'down') per step.",
     )
     parser.add_argument(

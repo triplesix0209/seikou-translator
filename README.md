@@ -26,7 +26,7 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 
 - `--region LEFT TOP WIDTH HEIGHT`: Truyền thẳng tọa độ vùng chụp (bỏ qua bước chọn bằng chuột).
 - `--scroll-method wheel|pagedown|down` (mặc định `wheel`): Cách cuộn trang.
-- `--scroll-amount 600`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
+- `--scroll-amount 1200`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
 - `--interval 0.6`: Thời gian chờ (giây) sau mỗi lần cuộn để ảnh kịp tải/hết hiệu ứng trôi.
 - `--delay 3.0`: Thời gian đếm ngược (giây) trước khi bắt đầu chụp.
 - `--keep-raw`: Lưu thêm các ảnh chụp gốc chưa cắt phần trùng vào `raw_frames/`.
