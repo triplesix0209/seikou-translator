@@ -16,7 +16,7 @@ Automated Chinese manhua / webtoon translation pipeline on **Windows**, designed
 | **Step 2** | **Done** | Vertical image stitching & panel splitting (`gutter` or `contour` mode) | `step2.py` / `src/seikou_translator/step2_panels.py` |
 | **Step 3** | **Done** | Panel picker (tkinter), RapidOCR Chinese OCR, bubble/box detection (flat bright region around text), bubble interior repaint, dialogue export (`dialogues.json` + `script.txt` + `debug/`) | `step3.py` / `src/seikou_translator/step3_clean.py` |
 | **Step 4** | **Done** | Rough translation (Gemini REST via `urllib`, chunked whole-chapter JSON prompt + glossary; Google Translate free fallback/alternative) + tkinter review/edit window | `step4.py` / `src/seikou_translator/step4_translate.py` |
-| **Step 5** | **TODO** | Chapter-level Re-translation / Polishing (Pass 2 with glossary, pronoun & tone consistency) + optional typesetting | `step5.py` / `src/seikou_translator/step5_polish.py` (proposed) |
+| **Step 5** | **Done** | Typesetting: Pillow text layout inside each bubble polygon (eroded mask, centred on the deepest point, largest size whose wrapped lines fit), tkinter adjust window (size/offset overrides), stitched `chapter.jpg` | `step5.py` / `src/seikou_translator/step5_typeset.py` |
 
 ---
 
@@ -118,6 +118,9 @@ Panels are saved as `panel_001.png`, `panel_002.png`, ... (plus optional `stitch
 
 #### Step 4 Output (`result/<chap>/step4/`)
 Only bubbles with `erased: true` are translated/reviewed. `translations.json` = Step 3 `dialogues.json` plus per-bubble `translation`, `engine` (`gemini:<model>` / `google`), `reviewed` (true after the user saved it in the review window). Re-runs keep existing translations whose `id` + `text` match (`--retranslate` to redo). `script.txt` lists source + translation. Config: `GEMINI_API_KEY` / `GEMINI_MODEL` via env or `.env` (gitignored), glossary `assets/glossary.txt`.
+
+#### Step 5 Output (`result/<chap>/step5/`)
+Typeset `panel_XXX.png`, `chapter.jpg` (or `chapter_NN.jpg` chunks of 60000 px), `layout.json` (`font`, per panel `texts[]` with `id`, `size`, `box`, `lines`, `overflow`), `overrides.json` (`{id: {size?, dx, dy, line_spacing?}}` from the adjust window), `style.json` (`{"font": path, "line_spacing": 1.18, "panel_fonts": {panel_filename: path}}`; global font chosen in the window's font box, which lists installed Windows/user fonts that pass a Vietnamese-glyph check). Font priority: `--font` > `style.json` > first file in `assets/fonts/` > `C:/Windows/Fonts/seguisb.ttf`.
 
 > **Note for Step 3+:** Sample real-world data (gitignored, local only) lives under `result/<chap>/` (produced by `run.bat`). Use a chapter's `result/<chap>/step2/` (panels with speech bubbles, narration boxes, vertical/horizontal Chinese text, SFX) as a real test fixture when developing Step 3, and write Step 3 output to `result/<chap>/step3/`.
 

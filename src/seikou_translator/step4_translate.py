@@ -12,6 +12,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from seikou_translator.ui import bind_recenter, place_centered
+
 TRANSLATIONS_FILE = "translations.json"
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
 
@@ -327,6 +329,7 @@ def review_translations_gui(
     vbar.pack(side="right", fill="y")
     canvas.pack(side="left", fill="both", expand=True)
     canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
+    bind_recenter(canvas, state)
     canvas.bind("<Button-1>", lambda _e: root.focus_set(), add="+")
 
     right = tk.Frame(body, bg="#222", width=620)
@@ -381,6 +384,7 @@ def review_translations_gui(
                 fill="#ffd400" if sel else "#7cf", font=("Segoe UI", 10, "bold"), tags=("region", tag),
             )
             canvas.tag_bind(tag, "<Button-1>", lambda _e, bid=b["id"]: select(bid, scroll=True))
+        canvas.move("region", state.get("ox", 0), 0)  # regions are drawn at x=0, align with the image
 
     def select(bid: str, scroll: bool = False) -> None:
         state["selected"] = bid
@@ -409,7 +413,7 @@ def review_translations_gui(
         canvas.delete("all")
         state["photo"] = ImageTk.PhotoImage(pil)
         canvas.create_image(0, 0, image=state["photo"], anchor="nw")
-        canvas.configure(scrollregion=(0, 0, pil.width, pil.height))
+        place_centered(canvas, state, pil.width, pil.height)
         canvas.yview_moveto(0)
 
         entries = [b for b in page["bubbles"] if is_translatable(b)]

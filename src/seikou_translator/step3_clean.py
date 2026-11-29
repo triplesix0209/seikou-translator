@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from seikou_translator.step2_panels import _save_rgb_array, list_image_files
+from seikou_translator.ui import bind_recenter, place_centered
 
 SELECTION_FILE = "selection.json"
 REVIEW_FILE = "review.json"
@@ -547,6 +548,7 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
     list_frame.pack(side="top", fill="both", expand=True, padx=8)
 
     canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
+    bind_recenter(canvas, state)
 
     def toggle(bubble: Bubble) -> None:
         bubble.erase = not bubble.erase
@@ -594,7 +596,7 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
                     tags=tag,
                 )
                 canvas.tag_bind(tag, "<Button-1>", lambda _e, b=bubble: toggle(b))
-        canvas.configure(scrollregion=(0, 0, pil.width, pil.height))
+        place_centered(canvas, state, pil.width, pil.height)
         canvas.yview_moveto(y_view)
 
         erase_count = sum(bool(b.erase) for b in page.bubbles)

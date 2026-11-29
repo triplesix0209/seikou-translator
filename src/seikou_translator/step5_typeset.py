@@ -1,0 +1,843 @@
+"""Step 5: typeset the reviewed translations into the cleaned panels."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from seikou_translator.step2_panels import _save_rgb_array
+from seikou_translator.ui import bind_recenter, place_centered
+
+OVERRIDES_FILE = "overrides.json"
+STYLE_FILE = "style.json"
+DEFAULT_LINE_SPACING = 1.18  # line height = font size x this
+VIETNAMESE_SAMPLE = "ạỡừẫđ"
+FONT_CANDIDATES = [
+    Path("C:/Windows/Fonts/seguisb.ttf"),  # Segoe UI Semibold
+    Path("C:/Windows/Fonts/segoeuib.ttf"),
+    Path("C:/Windows/Fonts/arialbd.ttf"),
+    Path("C:/Windows/Fonts/arial.ttf"),
+]
+
+Entry = dict[str, Any]
+
+
+def find_font(explicit: Path | None = None, fonts_dir: Path = Path("assets/fonts")) -> Path:
+    """--font, else the first font in assets/fonts, else a Windows font with Vietnamese glyphs."""
+    if explicit is not None:
+        if not explicit.exists():
+            raise FileNotFoundError(f"Font not found: {explicit}")
+        return explicit
+    if fonts_dir.is_dir():
+        for pattern in ("*.ttf", "*.otf", "*.ttc"):
+            found = sorted(fonts_dir.glob(pattern))
+            if found:
+                return found[0]
+    for candidate in FONT_CANDIDATES:
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError("No usable font found - put a .ttf file in assets/fonts or pass --font.")
+
+
+def font_dirs() -> list[Path]:
+    """Windows system fonts, per-user installed fonts, and the project's assets/fonts."""
+    import os
+
+    dirs = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        dirs.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
+    dirs.append(Path("assets/fonts"))
+    return [d for d in dirs if d.is_dir()]
+
+
+def supports_vietnamese(path: Path) -> bool:
+    """True if the font has real glyphs for Vietnamese letters (not the .notdef box)."""
+    try:
+        font = ImageFont.truetype(str(path), 24)
+        notdef = font.getmask("\U0010FFFD")
+        missing = (notdef.size, bytes(notdef))
+        return all(
+            (m.size, bytes(m)) != missing for m in (font.getmask(ch) for ch in VIETNAMESE_SAMPLE)
+        )
+    except Exception:  # noqa: BLE001 - broken / unsupported font files
+        return False
+
+
+def font_display_name(path: str) -> str:
+    try:
+        family, style = ImageFont.truetype(path, 12).getname()
+        return f"{family} {style}".strip() if style and style.lower() != "regular" else str(family)
+    except Exception:  # noqa: BLE001
+        return Path(path).name
+
+
+@lru_cache(maxsize=1)
+def list_vietnamese_fonts() -> tuple[tuple[str, str], ...]:
+    """(display name, path) of every installed font that can render Vietnamese, sorted by name."""
+    found: dict[str, str] = {}
+    for directory in font_dirs():
+        for path in sorted(directory.iterdir()):
+            if path.suffix.lower() not in (".ttf", ".otf", ".ttc") or not supports_vietnamese(path):
+                continue
+            name = font_display_name(str(path))
+            if name in found and found[name] != str(path):
+                name = f"{name} ({path.name})"
+            found[name] = str(path)
+    return tuple(sorted(found.items(), key=lambda item: item[0].lower()))
+
+
+def panel_font(style: dict[str, Any], panel_name: str) -> str:
+    """Font for one panel: its own font if set (style["panel_fonts"]), else the global font."""
+    own = (style.get("panel_fonts") or {}).get(panel_name)
+    return own if own and Path(own).exists() else style["font"]
+
+
+def load_style(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_style(path: Path, style: dict[str, Any]) -> None:
+    path.write_text(json.dumps(style, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+@lru_cache(maxsize=256)
+def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(path, size)
+
+
+# --------------------------------------------------------------------------- #
+# Layout
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Layout:
+    size: int
+    lines: list[str]
+    center: tuple[float, float]  # block centre in image coordinates
+    line_height: float
+    overflow: bool = False
+    box: tuple[int, int, int, int] = (0, 0, 0, 0)  # x, y, w, h of the text block
+
+
+@dataclass
+class Override:
+    size: int | None = None
+    dx: int = 0
+    dy: int = 0
+    line_spacing: float | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"dx": self.dx, "dy": self.dy}
+        if self.size is not None:
+            data["size"] = self.size
+        if self.line_spacing is not None:
+            data["line_spacing"] = round(self.line_spacing, 2)
+        return data
+
+    def is_default(self) -> bool:
+        return self.size is None and not self.dx and not self.dy and self.line_spacing is None
+
+
+def wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> list[str]:
+    """Greedy word wrap; words longer than the width are split by characters."""
+    lines: list[str] = []
+    for paragraph in text.replace("\r", "").split("\n"):
+        words = paragraph.split()
+        if not words:
+            continue
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            if font.getlength(candidate) <= max_width or not current:
+                current = candidate
+            else:
+                lines.append(current)
+                current = word
+            while font.getlength(current) > max_width and len(current) > 1:
+                # Split an over-long word.
+                cut = len(current)
+                while cut > 1 and font.getlength(current[:cut]) > max_width:
+                    cut -= 1
+                lines.append(current[:cut])
+                current = current[cut:]
+        if current:
+            lines.append(current)
+    return lines
+
+
+def region_mask(entry: Entry, shape: tuple[int, int]) -> np.ndarray:
+    """Area available for text: the bubble polygon (or the text box for free text)."""
+    mask = np.zeros(shape, dtype=np.uint8)
+    poly = entry.get("polygon") or []
+    if entry.get("type") in ("bubble", "box") and len(poly) >= 3:
+        cv2.fillPoly(mask, [np.asarray(poly, dtype=np.int32)], 1)
+    else:
+        x, y, w, h = entry.get("text_bbox") or entry.get("bbox") or (0, 0, 0, 0)
+        pad_x, pad_y = int(w * 0.25), int(h * 0.25)
+        cv2.rectangle(mask, (x - pad_x, y - pad_y), (x + w + pad_x, y + h + pad_y), 1, -1)
+    return mask
+
+
+def layout_text(
+    text: str,
+    mask: np.ndarray,
+    font_path: str,
+    override: Override | None = None,
+    max_size: int = 44,
+    min_size: int = 11,
+    margin_ratio: float = 0.08,
+    line_spacing: float = DEFAULT_LINE_SPACING,
+) -> Layout:
+    """Find the largest font size whose wrapped lines all fit inside the (eroded) mask."""
+    if override is not None and override.line_spacing is not None:
+        line_spacing = override.line_spacing
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return Layout(min_size, [text], (0.0, 0.0), min_size * 1.2, overflow=True)
+    x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    margin = max(3, int(min(bw, bh) * margin_ratio))
+    inner = cv2.erode(mask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
+    if inner.sum() < 0.15 * mask.sum():
+        inner = mask
+    # Centre on the deepest point (centre of the largest inscribed circle): ignores tails.
+    dist = cv2.distanceTransform(inner, cv2.DIST_L2, 5)
+    _, _, _, (cx, cy) = cv2.minMaxLoc(dist)
+    # Horizontal run of the mask through the deepest point; centre the text on that run.
+    run_l, run_r = cx, cx
+    while run_l > 0 and inner[cy, run_l - 1]:
+        run_l -= 1
+    while run_r < inner.shape[1] - 1 and inner[cy, run_r + 1]:
+        run_r += 1
+    row_width = float(run_r - run_l + 1)
+    cx = (run_l + run_r) / 2.0
+    # Same vertically through the new centre column.
+    col = int(round(cx))
+    run_t, run_b = cy, cy
+    while run_t > 0 and inner[run_t - 1, col]:
+        run_t -= 1
+    while run_b < inner.shape[0] - 1 and inner[run_b + 1, col]:
+        run_b += 1
+    cy = (run_t + run_b) / 2.0
+    integral = cv2.integral(inner)
+
+    def rect_inside(rx0: float, ry0: float, rx1: float, ry1: float) -> bool:
+        ix0, iy0 = int(np.floor(rx0)), int(np.floor(ry0))
+        ix1, iy1 = int(np.ceil(rx1)), int(np.ceil(ry1))
+        h, w = inner.shape
+        if ix0 < 0 or iy0 < 0 or ix1 > w or iy1 > h or ix1 <= ix0 or iy1 <= iy0:
+            return False
+        total = integral[iy1, ix1] - integral[iy0, ix1] - integral[iy1, ix0] + integral[iy0, ix0]
+        return total >= (ix1 - ix0) * (iy1 - iy0)
+
+    def try_size(size: int, width_fracs: tuple[float, ...]) -> Layout | None:
+        font = _font(font_path, size)
+        line_h = size * line_spacing
+        for frac in width_fracs:
+            lines = wrap_text(text, font, row_width * frac)
+            if not lines:
+                return None
+            block_h = line_h * len(lines)
+            top = cy - block_h / 2
+            ok = True
+            widest = 0.0
+            for i, line in enumerate(lines):
+                lw = font.getlength(line)
+                widest = max(widest, lw)
+                ly0 = top + i * line_h
+                if not rect_inside(cx - lw / 2, ly0, cx + lw / 2, ly0 + line_h):
+                    ok = False
+                    break
+            if ok:
+                box = (int(cx - widest / 2), int(top), int(widest), int(block_h))
+                return Layout(size, lines, (float(cx), float(cy)), line_h, box=box)
+        return None
+
+    fracs = (1.0, 0.92, 0.84, 0.76, 0.68, 0.6)
+    result: Layout | None = None
+    if override is not None and override.size is not None:
+        result = try_size(override.size, fracs)
+        if result is None:  # forced size does not fit: keep it anyway
+            font = _font(font_path, override.size)
+            lines = wrap_text(text, font, row_width)
+            lh = override.size * line_spacing
+            result = Layout(override.size, lines, (float(cx), float(cy)), lh, overflow=True)
+    else:
+        top_size = int(max(min_size, min(max_size, bh / 2.2)))
+        for size in range(top_size, min_size - 1, -1):
+            result = try_size(size, fracs)
+            if result is not None:
+                break
+        if result is None:
+            font = _font(font_path, min_size)
+            lines = wrap_text(text, font, row_width)
+            lh = min_size * line_spacing
+            result = Layout(min_size, lines, (float(cx), float(cy)), lh, overflow=True)
+
+    if result.box == (0, 0, 0, 0):
+        font = _font(font_path, result.size)
+        widest = max((font.getlength(t) for t in result.lines), default=0.0)
+        bh_text = result.line_height * len(result.lines)
+        result.box = (int(result.center[0] - widest / 2), int(result.center[1] - bh_text / 2), int(widest), int(bh_text))
+    if override is not None and (override.dx or override.dy):
+        result.center = (result.center[0] + override.dx, result.center[1] + override.dy)
+        x, y, w, h = result.box
+        result.box = (x + override.dx, y + override.dy, w, h)
+    return result
+
+
+def _text_colors(entry: Entry) -> tuple[tuple[int, int, int], tuple[int, int, int] | None, int]:
+    fill = entry.get("fill_color")
+    if entry.get("type") in ("bubble", "box") and fill:
+        lum = 0.299 * fill[0] + 0.587 * fill[1] + 0.114 * fill[2]
+        return ((0, 0, 0), None, 0) if lum >= 128 else ((255, 255, 255), None, 0)
+    return (0, 0, 0), (255, 255, 255), 3  # text on artwork: black with a white outline
+
+
+def render_panel(
+    image: np.ndarray,
+    entries: list[Entry],
+    font_path: str,
+    overrides: dict[str, Override] | None = None,
+    line_spacing: float = DEFAULT_LINE_SPACING,
+) -> tuple[np.ndarray, dict[str, Layout]]:
+    """Draw every translated entry onto a copy of the cleaned panel."""
+    pil = Image.fromarray(image)
+    draw = ImageDraw.Draw(pil)
+    layouts: dict[str, Layout] = {}
+    for entry in entries:
+        text = str(entry.get("translation", "")).strip()
+        if not text:
+            continue
+        mask = region_mask(entry, image.shape[:2])
+        layout = layout_text(text, mask, font_path, (overrides or {}).get(entry["id"]), line_spacing=line_spacing)
+        layouts[entry["id"]] = layout
+        font = _font(font_path, layout.size)
+        color, stroke, stroke_w = _text_colors(entry)
+        cx, cy = layout.center
+        top = cy - layout.line_height * len(layout.lines) / 2
+        for i, line in enumerate(layout.lines):
+            y = top + i * layout.line_height + layout.line_height / 2
+            draw.text(
+                (cx, y), line, font=font, fill=color, anchor="mm",
+                stroke_width=stroke_w, stroke_fill=stroke,
+            )
+    return np.asarray(pil), layouts
+
+
+# --------------------------------------------------------------------------- #
+# Document helpers
+# --------------------------------------------------------------------------- #
+
+
+def translated_entries(panel: dict[str, Any]) -> list[Entry]:
+    return [
+        b for b in panel.get("bubbles", [])
+        if b.get("erased", True) and str(b.get("translation", "")).strip()
+    ]
+
+
+def load_overrides(path: Path) -> dict[str, Override]:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        k: Override(size=v.get("size"), dx=int(v.get("dx", 0)), dy=int(v.get("dy", 0)), line_spacing=v.get("line_spacing"))
+        for k, v in data.items()
+    }
+
+
+def save_overrides(path: Path, overrides: dict[str, Override]) -> None:
+    data = {k: v.to_json() for k, v in overrides.items() if not v.is_default()}
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+@dataclass
+class PanelJob:
+    name: str  # output filename
+    image: np.ndarray  # cleaned panel
+    entries: list[Entry] = field(default_factory=list)
+
+
+def load_jobs(doc: dict[str, Any], cleaned_dir: Path) -> list[PanelJob]:
+    jobs = []
+    for panel in doc.get("panels", []):
+        with Image.open(cleaned_dir / panel["filename"]) as img:
+            image = np.asarray(img.convert("RGB"), dtype=np.uint8)
+        jobs.append(PanelJob(panel["filename"], image, translated_entries(panel)))
+    return jobs
+
+
+# --------------------------------------------------------------------------- #
+# Review window
+# --------------------------------------------------------------------------- #
+
+
+def review_layout_gui(
+    jobs: list[PanelJob],
+    style: dict[str, Any],
+    overrides: dict[str, Override],
+    max_display_width: int = 760,
+) -> bool:
+    """Adjust font (style["font"]), size (+/-, wheel+Ctrl) and position (drag). False = cancelled."""
+    import tkinter as tk
+    from tkinter import filedialog, ttk
+    from PIL import ImageTk
+
+    pages = [j for j in jobs if j.entries]
+    if not pages:
+        return True
+
+    root = tk.Tk()
+    root.configure(bg="#222")
+    root.geometry("1220x920")
+    state: dict[str, Any] = {"page": 0, "photo": None, "ok": False, "sel": None, "drag": None,
+                             "layouts": {}, "scale": 1.0, "boxes": True}
+
+    tk.Label(
+        root,
+        text="Click a text = select   |   drag = move   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   R = reset   |   "
+        "B = show/hide boxes   |   Left/Right = panel   |   Ctrl+S = save   |   Esc = cancel",
+        bg="#222", fg="#ddd", font=("Segoe UI", 10),
+    ).pack(side="top", fill="x", pady=4)
+
+    body = tk.Frame(root, bg="#222")
+    body.pack(side="top", fill="both", expand=True)
+    left = tk.Frame(body, bg="#222")
+    left.pack(side="left", fill="both", expand=True)
+    canvas = tk.Canvas(left, bg="#111", highlightthickness=0, cursor="fleur")
+    vbar = tk.Scrollbar(left, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vbar.set)
+    vbar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+
+    right = tk.Frame(body, bg="#222", width=380)
+    right.pack(side="right", fill="y")
+    right.pack_propagate(False)
+    # ---- font chooser (fonts installed on this computer + assets/fonts) ----
+    font_box = tk.Frame(right, bg="#222")
+    font_box.pack(side="top", fill="x", padx=8, pady=(8, 0))
+    tk.Label(font_box, text="Font (type to filter):", bg="#222", fg="#ddd", font=("Segoe UI", 10)).pack(anchor="w")
+    fonts = list(list_vietnamese_fonts())
+    font_names = [name for name, _ in fonts]
+    font_by_name = dict(fonts)
+    style.setdefault("panel_fonts", {})
+    font_var = tk.StringVar(value=font_display_name(style["font"]))
+    combo = ttk.Combobox(font_box, textvariable=font_var, values=font_names, height=25)
+    combo.pack(fill="x", pady=2)
+    scope_var = tk.StringVar(value="all")
+    scope_row = tk.Frame(font_box, bg="#222")
+    scope_row.pack(fill="x")
+    tk.Label(scope_row, text="Apply to:", bg="#222", fg="#ddd", font=("Segoe UI", 9)).pack(side="left")
+    for value, label in (("all", "All panels"), ("panel", "This panel only")):
+        tk.Radiobutton(
+            scope_row, text=label, value=value, variable=scope_var, bg="#222", fg="#ddd",
+            selectcolor="#333", activebackground="#333", activeforeground="#fff", font=("Segoe UI", 9),
+        ).pack(side="left", padx=2)
+    # File name on its own line (can be long), buttons on the next line so they never get squeezed.
+    font_file_label = tk.Label(
+        font_box, bg="#222", fg="#888", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=360
+    )
+    font_file_label.pack(fill="x")
+    font_row = tk.Frame(font_box, bg="#222")
+    font_row.pack(fill="x", pady=(2, 0))
+
+    def refresh_font_box() -> None:
+        """Show the font the current panel actually uses."""
+        name = pages[state["page"]].name
+        path = panel_font(style, name)
+        own = name in style["panel_fonts"]
+        font_var.set(font_display_name(path))
+        font_file_label.configure(
+            text=f"{Path(path).name}  " + ("(this panel's own font)" if own else "(global font)"),
+            fg="#ffb347" if own else "#888",
+        )
+        use_global_btn.configure(state="normal" if own else "disabled")
+
+    def set_font(path: str) -> None:
+        if scope_var.get() == "panel":
+            style["panel_fonts"][pages[state["page"]].name] = path
+        else:
+            style["font"] = path
+        render()
+
+    def use_global_font() -> None:
+        style["panel_fonts"].pop(pages[state["page"]].name, None)
+        render()
+
+    def on_font_selected(_e: Any = None) -> None:
+        path = font_by_name.get(font_var.get())
+        if path:
+            set_font(path)
+            canvas.focus_set()
+
+    def on_font_typed(event: Any) -> None:
+        if event.keysym in ("Up", "Down", "Return", "Escape", "Tab"):
+            return
+        query = font_var.get().lower()
+        combo.configure(values=[n for n in font_names if query in n.lower()] or font_names)
+
+    def browse_font() -> None:
+        path = filedialog.askopenfilename(
+            title="Choose a font file",
+            filetypes=[("Font files", "*.ttf *.otf *.ttc"), ("All files", "*.*")],
+            initialdir=str(Path(panel_font(style, pages[state["page"]].name)).parent),
+        )
+        if path:
+            set_font(path)
+
+    combo.bind("<<ComboboxSelected>>", on_font_selected)
+    combo.bind("<Return>", on_font_selected)
+    combo.bind("<KeyRelease>", on_font_typed)
+    use_global_btn = tk.Button(font_row, text="Use global font", command=use_global_font, font=("Segoe UI", 8))
+    use_global_btn.pack(side="left", padx=(4, 0))
+
+    lh_row = tk.Frame(font_box, bg="#222")
+    lh_row.pack(fill="x", pady=(6, 0))
+    tk.Label(lh_row, text="Line height (all texts):", bg="#222", fg="#ddd", font=("Segoe UI", 10)).pack(side="left")
+    style.setdefault("line_spacing", DEFAULT_LINE_SPACING)
+    lh_var = tk.StringVar(value=f"{float(style['line_spacing']):.2f}")
+
+    def on_global_lh(*_a: Any) -> None:
+        try:
+            value = round(float(lh_var.get()), 2)
+        except ValueError:
+            return
+        if 0.6 <= value <= 3.0 and value != style.get("line_spacing"):
+            style["line_spacing"] = value
+            render()
+
+    tk.Spinbox(
+        lh_row, from_=0.6, to=3.0, increment=0.05, format="%.2f", width=6,
+        textvariable=lh_var, command=on_global_lh,
+    ).pack(side="left", padx=6)
+    lh_var.trace_add("write", on_global_lh)
+    tk.Button(font_row, text="Browse...", command=browse_font, font=("Segoe UI", 8)).pack(side="left", before=use_global_btn)
+
+    info = tk.Label(right, bg="#222", fg="#fff", font=("Segoe UI", 11), anchor="nw", justify="left", wraplength=360)
+    info.pack(side="top", fill="both", expand=True, padx=8, pady=8)
+    footer = tk.Frame(right, bg="#222")
+    footer.pack(side="bottom", fill="x", padx=8, pady=8)
+
+    def page() -> PanelJob:
+        return pages[state["page"]]
+
+    def render(keep_scroll: bool = True) -> None:
+        job = page()
+        out, layouts = render_panel(
+            job.image, job.entries, panel_font(style, job.name), overrides,
+            float(style.get("line_spacing", DEFAULT_LINE_SPACING)),
+        )
+        state["layouts"] = layouts
+        h, w = out.shape[:2]
+        scale = min(1.0, max_display_width / w)
+        state["scale"] = scale
+        pil = Image.fromarray(out)
+        if scale < 1.0:
+            pil = pil.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        y_view = canvas.yview()[0] if keep_scroll else 0.0
+        canvas.delete("all")
+        state["photo"] = ImageTk.PhotoImage(pil)
+        canvas.create_image(0, 0, image=state["photo"], anchor="nw")
+        for entry in job.entries:
+            lay = layouts.get(entry["id"])
+            if lay is None:
+                continue
+            x, y, bw, bh = (v * scale for v in lay.box)
+            sel = entry["id"] == state["sel"]
+            if state["boxes"] or sel or lay.overflow:
+                color = "#ffd400" if sel else ("#ff3b3b" if lay.overflow else "#3af")
+                canvas.create_rectangle(x - 3, y - 3, x + bw + 3, y + bh + 3, outline=color,
+                                        width=3 if sel else 1, dash=() if sel else (4, 3))
+        place_centered(canvas, state, pil.width, pil.height)
+        canvas.yview_moveto(y_view)
+        root.title(f"Step 5 - typesetting - panel {state['page'] + 1}/{len(pages)}")
+        refresh_font_box()
+        update_info()
+
+    def update_info() -> None:
+        job = page()
+        lines = [f"Panel {state['page'] + 1}/{len(pages)}: {job.name}", ""]  # font shown above
+        overflow = [e["id"] for e in job.entries if state["layouts"].get(e["id"]) and state["layouts"][e["id"]].overflow]
+        if overflow:
+            lines.append("Does not fit (red): " + ", ".join(overflow))
+            lines.append("")
+        sel = next((e for e in job.entries if e["id"] == state["sel"]), None)
+        if sel is not None:
+            lay = state["layouts"].get(sel["id"])
+            ov = overrides.get(sel["id"], Override())
+            lines += [
+                f"Selected: {sel['id']} [{sel['type']}]",
+                f"Font size: {lay.size if lay else '-'}" + ("  (manual)" if ov.size else "  (auto)"),
+                "Line height: "
+                + (f"{ov.line_spacing:.2f}  (this text, [ / ] to change)" if ov.line_spacing is not None
+                   else f"{float(style.get('line_spacing', DEFAULT_LINE_SPACING)):.2f}  (global, [ / ] for this text)"),
+                f"Offset: dx={ov.dx}, dy={ov.dy}",
+                "",
+                sel.get("translation", ""),
+            ]
+        else:
+            lines.append("Click a text block to adjust it.")
+        info.configure(text="\n".join(lines))
+
+    def hit(event: Any) -> str | None:
+        x = (canvas.canvasx(event.x) - state.get("ox", 0)) / state["scale"]
+        y = canvas.canvasy(event.y) / state["scale"]
+        best = None
+        for entry in page().entries:
+            lay = state["layouts"].get(entry["id"])
+            if lay is None:
+                continue
+            bx, by, bw, bh = lay.box
+            if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
+                best = entry["id"]
+        return best
+
+    def on_press(event: Any) -> None:
+        state["sel"] = hit(event)
+        state["drag"] = (event.x, event.y) if state["sel"] else None
+        render()
+
+    def on_motion(event: Any) -> None:
+        if not state["drag"] or not state["sel"]:
+            return
+        px, py = state["drag"]
+        dx = int(round((event.x - px) / state["scale"]))
+        dy = int(round((event.y - py) / state["scale"]))
+        if dx or dy:
+            ov = overrides.setdefault(state["sel"], Override())
+            ov.dx += dx
+            ov.dy += dy
+            state["drag"] = (event.x, event.y)
+            render()
+
+    def change_size(delta: int) -> None:
+        sid = state["sel"]
+        if not sid:
+            return
+        lay = state["layouts"].get(sid)
+        ov = overrides.setdefault(sid, Override())
+        base = ov.size or (lay.size if lay else 20)
+        ov.size = max(8, min(120, base + delta))
+        render()
+
+    def change_line_spacing(delta: float) -> None:
+        sid = state["sel"]
+        if not sid:
+            return
+        ov = overrides.setdefault(sid, Override())
+        base = ov.line_spacing if ov.line_spacing is not None else float(style.get("line_spacing", DEFAULT_LINE_SPACING))
+        ov.line_spacing = round(max(0.6, min(3.0, base + delta)), 2)
+        render()
+
+    def reset(_e: Any = None) -> None:
+        if state["sel"]:
+            overrides.pop(state["sel"], None)
+            render()
+
+    def go(delta: int) -> None:
+        new = state["page"] + delta
+        if 0 <= new < len(pages):
+            state["page"] = new
+            state["sel"] = None
+            render(keep_scroll=False)
+
+    def toggle_boxes(_e: Any = None) -> None:
+        state["boxes"] = not state["boxes"]
+        render()
+
+    def finish(_e: Any = None) -> None:
+        state["ok"] = True
+        root.destroy()
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_motion)
+    canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
+    bind_recenter(canvas, state)
+    canvas.bind("<Control-MouseWheel>", lambda e: change_size(1 if e.delta > 0 else -1))
+    def shortcut(action: Callable[[], None]) -> Callable[[Any], None]:
+        def _handler(_e: Any) -> None:
+            if isinstance(root.focus_get(), (tk.Entry, ttk.Entry, ttk.Combobox)):
+                return  # typing in the font box
+            action()
+
+        return _handler
+
+    for key in ("<plus>", "<equal>", "<KP_Add>"):
+        root.bind(key, shortcut(lambda: change_size(1)))
+    for key in ("<minus>", "<KP_Subtract>"):
+        root.bind(key, shortcut(lambda: change_size(-1)))
+    root.bind("<r>", shortcut(reset))
+    root.bind("<bracketleft>", shortcut(lambda: change_line_spacing(-0.05)))
+    root.bind("<bracketright>", shortcut(lambda: change_line_spacing(0.05)))
+    root.bind("<b>", shortcut(toggle_boxes))
+    root.bind("<Left>", shortcut(lambda: go(-1)))
+    root.bind("<Right>", shortcut(lambda: go(1)))
+    canvas.bind("<ButtonPress-1>", lambda _e: canvas.focus_set(), add="+")
+    root.bind("<Control-s>", finish)
+    root.bind("<Escape>", lambda _e: root.destroy())
+
+    row1 = tk.Frame(footer, bg="#222")
+    row1.pack(fill="x", pady=2)
+    tk.Button(row1, text="A-", width=4, command=lambda: change_size(-1)).pack(side="left", padx=2)
+    tk.Button(row1, text="A+", width=4, command=lambda: change_size(1)).pack(side="left", padx=2)
+    tk.Button(row1, text="LH-  [", command=lambda: change_line_spacing(-0.05)).pack(side="left", padx=(8, 2))
+    tk.Button(row1, text="LH+  ]", command=lambda: change_line_spacing(0.05)).pack(side="left", padx=2)
+    tk.Button(row1, text="Reset (R)", command=reset).pack(side="left", padx=(8, 2))
+    row2 = tk.Frame(footer, bg="#222")
+    row2.pack(fill="x", pady=2)
+    tk.Button(row2, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
+    tk.Button(row2, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
+    tk.Button(row2, text="Save (Ctrl+S)", command=finish).pack(side="right", padx=2)
+
+    render(keep_scroll=False)
+    root.after(50, root.focus_force)
+    root.mainloop()
+    return bool(state["ok"])
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline
+# --------------------------------------------------------------------------- #
+
+
+def write_outputs(
+    jobs: list[PanelJob],
+    output_dir: Path,
+    font_path: str,
+    overrides: dict[str, Override],
+    image_format: str = "png",
+    stitch: bool = True,
+    log_fn: Callable[[str], None] | None = print,
+    line_spacing: float = DEFAULT_LINE_SPACING,
+    panel_fonts: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    ext = image_format.lower().lstrip(".")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rendered: list[np.ndarray] = []
+    report: dict[str, Any] = {"font": font_path, "line_spacing": line_spacing, "panels": []}
+    current = set()
+    for job in jobs:
+        job_font = panel_font({"font": font_path, "panel_fonts": panel_fonts or {}}, job.name)
+        out, layouts = render_panel(job.image, job.entries, job_font, overrides, line_spacing)
+        stem = Path(job.name).stem
+        current.add(stem)
+        _save_rgb_array(out, output_dir / f"{stem}.{ext}", ext)
+        rendered.append(out)
+        report["panels"].append(
+            {
+                "filename": f"{stem}.{ext}",
+                "font": job_font,
+                "texts": [
+                    {"id": k, "size": v.size, "box": list(v.box), "lines": v.lines, "overflow": v.overflow}
+                    for k, v in layouts.items()
+                ],
+            }
+        )
+    for old in output_dir.glob("panel_*.*"):
+        if old.stem not in current:
+            old.unlink()
+
+    if stitch and rendered:
+        width = max(img.shape[1] for img in rendered)
+        parts = []
+        for img in rendered:
+            if img.shape[1] != width:
+                scale = width / img.shape[1]
+                img = cv2.resize(img, (width, int(round(img.shape[0] * scale))), interpolation=cv2.INTER_LANCZOS4)
+            parts.append(img)
+        strip = np.concatenate(parts, axis=0)
+        # JPEG is limited to 65535 px; split very long chapters into several files.
+        for old in output_dir.glob("chapter*.jpg"):
+            old.unlink()
+        limit = 60000
+        chunks = [strip[i : i + limit] for i in range(0, strip.shape[0], limit)]
+        for i, chunk in enumerate(chunks, start=1):
+            name = "chapter.jpg" if len(chunks) == 1 else f"chapter_{i:02d}.jpg"
+            _save_rgb_array(np.ascontiguousarray(chunk), output_dir / name, "jpg")
+        report["chapter_files"] = ["chapter.jpg"] if len(chunks) == 1 else [f"chapter_{i:02d}.jpg" for i in range(1, len(chunks) + 1)]
+
+    (output_dir / "layout.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    overflow = [t["id"] for p in report["panels"] for t in p["texts"] if t["overflow"]]
+    if log_fn is not None and overflow:
+        log_fn(f"  [!] Text does not fit in: {', '.join(overflow)} (adjust in the review window)")
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Step 5: typeset translations into the cleaned panels.")
+    parser.add_argument("step4_dir", type=Path, help="Step 4 output directory (translations.json).")
+    parser.add_argument("-o", "--output", type=Path, default=None, help="Output directory (default: sibling 'step5').")
+    parser.add_argument("--cleaned", type=Path, default=None, help="Cleaned panels directory (default: sibling 'step3').")
+    parser.add_argument(
+        "--font", type=Path, default=None,
+        help="Font file. Default: the font chosen last time (step5/style.json), else the first font in "
+        "assets/fonts, else Segoe UI Semibold. It can also be changed in the --review window.",
+    )
+    parser.add_argument("--review", action="store_true", help="Open the window to adjust font size / position per text.")
+    parser.add_argument("--no-stitch", action="store_true", help="Do not write the stitched chapter.jpg.")
+    parser.add_argument("--format", dest="image_format", choices=["png", "jpg", "webp"], default="png")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    step4_dir: Path = args.step4_dir
+    output_dir: Path = args.output or step4_dir.parent / "step5"
+    cleaned_dir: Path = args.cleaned or step4_dir.parent / "step3"
+    translations = step4_dir / "translations.json"
+    if not translations.exists():
+        print(f"{translations} not found - run Step 4 first.")
+        return 1
+    doc = json.loads(translations.read_text(encoding="utf-8"))
+    style_path = output_dir / STYLE_FILE
+    style = load_style(style_path)
+    if args.font is not None or not style.get("font") or not Path(style["font"]).exists():
+        style["font"] = str(find_font(args.font))
+
+    jobs = load_jobs(doc, cleaned_dir)
+    total = sum(len(j.entries) for j in jobs)
+    untranslated = sum(
+        1 for p in doc.get("panels", []) for b in p.get("bubbles", [])
+        if b.get("erased", True) and str(b.get("text", "")).strip() and not str(b.get("translation", "")).strip()
+    )
+    print(f"Typesetting {total} texts on {len(jobs)} panels...")
+    if untranslated:
+        print(f"  [!] {untranslated} erased regions have no translation (left empty).")
+
+    overrides_path = output_dir / OVERRIDES_FILE
+    overrides = load_overrides(overrides_path)
+    if args.review:
+        print("Adjust the text layout in the review window...")
+        if not review_layout_gui(jobs, style, overrides):
+            print("Review cancelled - nothing was written.")
+            return 1
+    output_dir.mkdir(parents=True, exist_ok=True)
+    save_overrides(overrides_path, overrides)
+    save_style(style_path, style)
+    font_path = style["font"]
+    print(f"Font: {font_display_name(font_path)} ({font_path})")
+    report = write_outputs(
+        jobs, output_dir, font_path, overrides, args.image_format, stitch=not args.no_stitch,
+        line_spacing=float(style.get("line_spacing", DEFAULT_LINE_SPACING)),
+        panel_fonts=style.get("panel_fonts") or {},
+    )
+    chapter = ", ".join(report.get("chapter_files", []))
+    print(f"Step 5 complete: {len(jobs)} panels -> {output_dir}" + (f" ({chapter})" if chapter else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

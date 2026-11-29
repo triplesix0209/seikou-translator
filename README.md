@@ -5,6 +5,7 @@ Pipeline dịch manhua/webtoon từng bước. Hiện tại đã triển khai:
 - **Bước 2:** Ghép dọc các ảnh và tách thành từng panel riêng lẻ.
 - **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch.
 - **Bước 4:** Dịch sơ sang tiếng Việt (Gemini API hoặc Google Translate free), rồi mở cửa sổ để kiểm tra/sửa bản dịch.
+- **Bước 5:** Ghép bản dịch vào ảnh đã xóa chữ (tự canh cỡ chữ theo bóng thoại), cửa sổ chỉnh cỡ/vị trí, xuất cả chap thành một ảnh dài.
 
 ## Cài đặt môi trường
 
@@ -15,7 +16,7 @@ python -m venv .venv
 
 ## Chạy nhanh toàn bộ pipeline (khuyên dùng)
 
-Nhấp đúp `run.bat`, chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–4). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+Nhấp đúp `run.bat`, chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–5). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
 
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
@@ -104,6 +105,21 @@ Kết quả trong `result/<chap>/step3/`:
 Kết quả trong `result/<chap>/step4/`:
 - `translations.json`: giống `dialogues.json` của Bước 3, thêm `translation`, `engine`, `reviewed` cho từng vùng.
 - `script.txt`: `[id] (loại) câu gốc` và dòng `-> bản dịch`, câu chưa kiểm tra có nhãn `(draft)`.
+
+## Chạy Bước 5 riêng (Ghép chữ vào ảnh)
+
+```powershell
+.venv\Scripts\python.exe step5.py result/chap01/step4 --review
+```
+
+- Lấy ảnh đã xóa chữ ở `step3/` và bản dịch ở `step4/translations.json`, chỉ ghép các vùng đã xóa có bản dịch.
+- Chữ được căn giữa trong bóng thoại, tự xuống dòng theo hình dạng bóng và chọn cỡ chữ lớn nhất còn vừa. Chữ đen trên bóng sáng, chữ trắng trên bóng tối; chữ trên tranh có viền trắng.
+- Font: đổi ngay trong cửa sổ `--review` (ô **Font** ở góc phải: gõ để lọc, chọn trong danh sách font đã cài trên máy có đủ dấu tiếng Việt, hoặc **Browse...** để chọn file `.ttf/.otf`). **Apply to**: `All panels` = font chung (mặc định), `This panel only` = font riêng cho panel đang xem; nút **Use global font** bỏ font riêng. Font chung, font riêng từng panel và line height lưu ở `step5/style.json` và dùng lại lần sau.
+- Line height: ô **Line height (all texts)** chỉnh cho mọi khung chữ (mặc định 1.18 × cỡ chữ); chọn một khung chữ rồi bấm `[` / `]` (hoặc nút `LH-`/`LH+`) để chỉnh riêng khung đó. Mặc định lần đầu: font đầu tiên trong `assets/fonts/`, nếu không có thì Segoe UI Semibold. Dòng lệnh: `--font đường_dẫn.ttf`.
+- `--review`: Cửa sổ chỉnh chữ: bấm chọn khối chữ, kéo để dời, `+`/`-` (hoặc `Ctrl`+lăn chuột) đổi cỡ, `[`/`]` đổi line height, `R` về tự động, `B` ẩn/hiện khung, `←/→` chuyển panel, `Ctrl+S` lưu, `Esc` hủy. Khung đỏ = chữ không vừa bóng. Chỉnh sửa lưu ở `step5/overrides.json` và dùng lại lần sau.
+- `--no-stitch`: không xuất ảnh ghép cả chap.
+
+Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ dịch), `chapter.jpg` (cả chap ghép dọc; chap rất dài sẽ chia thành `chapter_01.jpg`, `chapter_02.jpg`, ...), `layout.json` (cỡ chữ, vị trí, các dòng, cờ `overflow` cho từng vùng).
 
 ## Chạy test
 

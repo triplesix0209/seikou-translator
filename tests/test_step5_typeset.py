@@ -1,0 +1,191 @@
+"""Tests for Step 5: text layout inside bubbles and typeset output."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from seikou_translator.step5_typeset import (
+    Override,
+    find_font,
+    layout_text,
+    load_overrides,
+    main,
+    render_panel,
+    save_overrides,
+    wrap_text,
+    _font,
+)
+
+FONT = str(find_font())
+
+
+def _ellipse_polygon(cx: int, cy: int, ax: int, ay: int) -> list[list[int]]:
+    pts = cv2.ellipse2Poly((cx, cy), (ax, ay), 0, 0, 360, 10)
+    return pts.tolist()
+
+
+def _bubble_panel() -> tuple[np.ndarray, dict]:
+    img = np.full((500, 600, 3), 60, dtype=np.uint8)
+    poly = _ellipse_polygon(300, 220, 200, 120)
+    cv2.fillPoly(img, [np.asarray(poly, dtype=np.int32)], (255, 255, 255))
+    cv2.polylines(img, [np.asarray(poly, dtype=np.int32)], True, (0, 0, 0), 4)
+    entry = {
+        "id": "p001_b01", "type": "bubble", "text": "你好", "erased": True,
+        "translation": "Lần này thì đừng hòng thoát! Đầu hàng đi!",
+        "polygon": poly, "bbox": [100, 100, 400, 240], "text_bbox": [200, 180, 200, 80],
+        "fill_color": [255, 255, 255],
+    }
+    return img, entry
+
+
+def test_wrap_text_respects_width_and_splits_long_words() -> None:
+    font = _font(FONT, 20)
+    lines = wrap_text("một hai ba bốn năm sáu bảy tám chín mười", font, 90)
+    assert len(lines) > 1 and all(font.getlength(line) <= 90 for line in lines)
+    long_word = wrap_text("Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", font, 60)
+    assert len(long_word) > 1 and all(font.getlength(line) <= 60 for line in long_word)
+
+
+def test_layout_fits_inside_bubble_and_is_centered() -> None:
+    img, entry = _bubble_panel()
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(mask, [np.asarray(entry["polygon"], dtype=np.int32)], 1)
+    lay = layout_text(entry["translation"], mask, FONT)
+    assert not lay.overflow
+    assert lay.size >= 20  # a roomy bubble should get a readable size
+    x, y, w, h = lay.box
+    assert mask[y, x] and mask[y + h - 1, x + w - 1] and mask[y, x + w - 1] and mask[y + h - 1, x]
+    assert abs((x + w / 2) - 300) < 6 and abs((y + h / 2) - 220) < 6
+
+
+def test_render_draws_only_inside_bubble_and_overrides_apply() -> None:
+    img, entry = _bubble_panel()
+    out, layouts = render_panel(img, [entry], FONT)
+    changed = np.any(out != img, axis=2)
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(mask, [np.asarray(entry["polygon"], dtype=np.int32)], 1)
+    assert changed.sum() > 500
+    assert not np.any(changed & (mask == 0))  # nothing drawn outside the bubble
+    assert out[changed].mean() < 128  # dark text on the white bubble
+
+    auto = layouts["p001_b01"]
+    _, moved = render_panel(img, [entry], FONT, {"p001_b01": Override(size=auto.size - 4, dx=15, dy=-10)})
+    lay = moved["p001_b01"]
+    assert lay.size == auto.size - 4
+    assert abs(lay.center[0] - (auto.center[0] + 15)) < 1e-6 and abs(lay.center[1] - (auto.center[1] - 10)) < 1e-6
+
+
+def test_overrides_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "overrides.json"
+    save_overrides(path, {"a": Override(size=18, dx=3), "b": Override(), "c": Override(dy=-2)})
+    loaded = load_overrides(path)
+    assert set(loaded) == {"a", "c"}
+    assert loaded["a"].size == 18 and loaded["a"].dx == 3 and loaded["c"].size is None
+
+
+def test_main_writes_panels_and_chapter(tmp_path: Path) -> None:
+    img, entry = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    Image.fromarray(img).save(chap / "step3" / "panel_001.png")
+    Image.fromarray(img).save(chap / "step3" / "panel_002.png")
+    kept = dict(entry, id="p002_b01", erased=False)  # text kept on the image: not typeset
+    doc = {"panels": [
+        {"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]},
+        {"filename": "panel_002.png", "source": "panel_002.png", "bubbles": [kept]},
+    ]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    assert main([str(chap / "step4"), "--font", FONT]) == 0
+    out = chap / "step5"
+    p1 = np.asarray(Image.open(out / "panel_001.png").convert("RGB"))
+    p2 = np.asarray(Image.open(out / "panel_002.png").convert("RGB"))
+    assert np.any(p1 != img) and np.array_equal(p2, img)
+    chapter = Image.open(out / "chapter.jpg")
+    assert chapter.size == (600, 1000)
+    report = json.loads((out / "layout.json").read_text(encoding="utf-8"))
+    assert [t["id"] for t in report["panels"][0]["texts"]] == ["p001_b01"]
+    assert report["panels"][1]["texts"] == []
+
+
+def test_vietnamese_font_detection_and_listing() -> None:
+    from seikou_translator.step5_typeset import list_vietnamese_fonts, supports_vietnamese
+
+    assert supports_vietnamese(Path(FONT))
+    symbol = Path("C:/Windows/Fonts/wingding.ttf")
+    if symbol.exists():
+        assert not supports_vietnamese(symbol)
+    fonts = dict(list_vietnamese_fonts())
+    import os
+
+    assert os.path.normcase(FONT) in {os.path.normcase(p) for p in fonts.values()}
+    assert all(supports_vietnamese(Path(p)) for p in list(fonts.values())[:5])
+
+
+def test_chosen_font_is_remembered(tmp_path: Path) -> None:
+    img, entry = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    Image.fromarray(img).save(chap / "step3" / "panel_001.png")
+    doc = {"panels": [{"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]}]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    other = next((p for p in ("C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/tahoma.ttf") if Path(p).exists()), FONT)
+    assert main([str(chap / "step4"), "--font", other]) == 0
+    style = json.loads((chap / "step5" / "style.json").read_text(encoding="utf-8"))
+    assert Path(style["font"]) == Path(other)
+    # Next run without --font keeps the chosen font.
+    assert main([str(chap / "step4")]) == 0
+    report = json.loads((chap / "step5" / "layout.json").read_text(encoding="utf-8"))
+    assert Path(report["font"]) == Path(other)
+
+
+def test_line_spacing_global_and_per_text() -> None:
+    img, entry = _bubble_panel()
+    entry = dict(entry, translation="một hai ba bốn năm sáu bảy tám chín mười mười một")
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(mask, [np.asarray(entry["polygon"], dtype=np.int32)], 1)
+    forced = Override(size=20)
+    tight = layout_text(entry["translation"], mask, FONT, forced, line_spacing=1.0)
+    loose = layout_text(entry["translation"], mask, FONT, forced, line_spacing=1.6)
+    assert len(tight.lines) == len(loose.lines) > 1
+    assert abs(loose.line_height - 32.0) < 1e-6 and abs(tight.line_height - 20.0) < 1e-6
+    own = layout_text(entry["translation"], mask, FONT, Override(size=20, line_spacing=2.0), line_spacing=1.0)
+    assert abs(own.line_height - 40.0) < 1e-6  # per-text value wins over the global one
+
+
+def test_per_panel_font_and_overrides_with_line_spacing(tmp_path: Path) -> None:
+    img, entry = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    for name in ("panel_001.png", "panel_002.png"):
+        Image.fromarray(img).save(chap / "step3" / name)
+    doc = {"panels": [
+        {"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]},
+        {"filename": "panel_002.png", "source": "panel_002.png", "bubbles": [dict(entry, id="p002_b01")]},
+    ]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    other = next((p for p in ("C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/tahoma.ttf") if Path(p).exists()), FONT)
+    (chap / "step5").mkdir()
+    (chap / "step5" / "style.json").write_text(
+        json.dumps({"font": FONT, "line_spacing": 1.3, "panel_fonts": {"panel_002.png": other}}), encoding="utf-8"
+    )
+    (chap / "step5" / "overrides.json").write_text(
+        json.dumps({"p001_b01": {"dx": 0, "dy": 0, "line_spacing": 1.5}}), encoding="utf-8"
+    )
+
+    assert main([str(chap / "step4")]) == 0
+    report = json.loads((chap / "step5" / "layout.json").read_text(encoding="utf-8"))
+    assert Path(report["panels"][0]["font"]) == Path(FONT)
+    assert Path(report["panels"][1]["font"]) == Path(other)
+    assert report["line_spacing"] == 1.3
+    saved = load_overrides(chap / "step5" / "overrides.json")
+    assert saved["p001_b01"].line_spacing == 1.5
