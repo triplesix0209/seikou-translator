@@ -4,6 +4,7 @@ Pipeline dịch manhua/webtoon từng bước. Hiện tại đã triển khai:
 - **Bước 1:** Tự động cuộn màn hình, chụp ảnh vùng đọc truyện và cắt bỏ phần ảnh chồng lấn (*overlap*).
 - **Bước 2:** Ghép dọc các ảnh và tách thành từng panel riêng lẻ.
 - **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch.
+- **Bước 4:** Dịch sơ sang tiếng Việt (Gemini API hoặc Google Translate free), rồi mở cửa sổ để kiểm tra/sửa bản dịch.
 
 ## Cài đặt môi trường
 
@@ -14,7 +15,7 @@ python -m venv .venv
 
 ## Chạy nhanh toàn bộ pipeline (khuyên dùng)
 
-Nhấp đúp `run.bat`, chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào**. Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+Nhấp đúp `run.bat`, chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–4). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
 
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
@@ -82,6 +83,27 @@ Kết quả trong `result/<chap>/step3/`:
 - `dialogues.json`: mỗi vùng chữ có `id` (vd `p003_b01`), `type` (`bubble`, `box`, `sfx`, `text`), `text`, `translation` (để trống cho bước dịch), `bbox`/`polygon` của bóng, `text_bbox`, `fill_color`, `vertical`, `erased` (đã xóa hay giữ) và từng dòng OCR kèm độ tin cậy.
 - `script.txt`: kịch bản dạng `[p003_b01] (bubble) 宋爵爷，...` để đọc/dịch nhanh.
 - `debug/panel_XXX.jpg`: ảnh gốc có khoanh vùng + id từng bóng để kiểm tra (xanh lá = bóng thoại, cam = khung, đỏ = SFX, vàng = chữ trên tranh).
+
+## Chạy Bước 4 riêng (Dịch sơ & Kiểm tra)
+
+```powershell
+.venv\Scripts\python.exe step4.py result/chap01/step3 --review
+```
+
+- Chỉ dịch các vùng chữ đã được xóa ở Bước 3 (`erased: true`); SFX/chữ được giữ trên tranh thì bỏ qua.
+- Engine: `--engine auto` (mặc định) dùng **Gemini** nếu có `GEMINI_API_KEY`, không có thì dùng **Google Translate free** (không cần key, dịch từng câu, chất lượng thô). Gemini dịch cả chap trong một lần gọi nên giữ được ngữ cảnh, xưng hô và tên Hán Việt; câu nào Gemini lỗi sẽ tự dịch bù bằng Google.
+- Cấu hình Gemini: tạo file `.env` ở thư mục gốc (đã được gitignore):
+  ```
+  GEMINI_API_KEY=your-key
+  GEMINI_MODEL=gemini-flash-latest
+  ```
+- `--glossary` (mặc định `assets/glossary.txt` nếu có): bảng thuật ngữ cho Gemini, mỗi dòng `宋爵爷 = Tống tước gia`.
+- `--review`: Cửa sổ kiểm tra từng panel: bên trái là panel gốc, bên phải là từng câu tiếng Trung + ô sửa bản dịch. Bấm vào vùng trên ảnh để nhảy tới câu đó. Câu gốc chọn được bằng chuột để copy (hoặc nút `Copy`), nút `Google` để dịch lại riêng câu đó. `PageUp/PageDown` chuyển panel, `Ctrl+S` lưu và hoàn tất, `Esc` hủy (bỏ các sửa đổi, bản dịch sơ vẫn giữ).
+- Bản dịch đã sửa được giữ lại ở các lần chạy sau (chỉ dịch câu mới/câu có OCR thay đổi). `--retranslate` để dịch lại toàn bộ.
+
+Kết quả trong `result/<chap>/step4/`:
+- `translations.json`: giống `dialogues.json` của Bước 3, thêm `translation`, `engine`, `reviewed` cho từng vùng.
+- `script.txt`: `[id] (loại) câu gốc` và dòng `-> bản dịch`, câu chưa kiểm tra có nhãn `(draft)`.
 
 ## Chạy test
 

@@ -1,0 +1,577 @@
+"""Step 4: rough-translate Step 3 dialogue (Google Translate free / Gemini), then review & edit."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+TRANSLATIONS_FILE = "translations.json"
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+
+Entry = dict[str, Any]
+TranslateFn = Callable[[list[Entry]], dict[str, str]]  # entries -> {id: translation}
+
+
+# --------------------------------------------------------------------------- #
+# Config helpers
+# --------------------------------------------------------------------------- #
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    """Minimal .env loader (KEY=VALUE lines); existing environment variables win."""
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def load_glossary(path: Path | None) -> list[str]:
+    """Glossary lines like '宋爵爷 = Tống tước gia' (blank lines / # comments ignored)."""
+    if path is None or not path.exists():
+        return []
+    lines = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            lines.append(line)
+    return lines
+
+
+def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float = 120) -> Any:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+# --------------------------------------------------------------------------- #
+# Engines
+# --------------------------------------------------------------------------- #
+
+
+def google_translate_text(text: str, source: str = "zh-CN", target: str = "vi", timeout: float = 20) -> str:
+    """Translate one string with the free (unofficial) Google Translate endpoint."""
+    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={source}&tl={target}&dt=t"
+    body = urllib.parse.urlencode({"q": text}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+
+
+def make_google_fn(target: str = "vi", delay: float = 0.15, log_fn: Callable[[str], None] | None = print) -> TranslateFn:
+    def _translate(entries: list[Entry]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for i, entry in enumerate(entries, start=1):
+            for attempt in range(3):
+                try:
+                    out[entry["id"]] = google_translate_text(entry["text"], target=target)
+                    break
+                except (urllib.error.URLError, TimeoutError, ValueError, IndexError) as exc:
+                    if attempt == 2:
+                        if log_fn is not None:
+                            log_fn(f"  [!] Google failed for {entry['id']}: {exc}")
+                    else:
+                        time.sleep(1.0 + attempt)
+            if log_fn is not None and i % 10 == 0:
+                log_fn(f"  Google: {i}/{len(entries)}")
+            time.sleep(delay)
+        return out
+
+    return _translate
+
+
+GEMINI_PROMPT = """You are a professional translator of Chinese manhua (comics) into natural, fluent Vietnamese.
+Translate every item of the JSON list below. Rules:
+- Items are in reading order and belong to one chapter; use the surrounding lines as context.
+- Keep forms of address and pronouns consistent for each character (choose Vietnamese pronouns that
+  fit the genre and the relationship, e.g. ta/ngươi, huynh/đệ, tỷ/muội, ngài, ...).
+- Use Sino-Vietnamese (Hán Việt) readings for personal names, place names, ranks and techniques.
+- Keep it short enough to fit a speech bubble; keep the tone (shouting, questions, ellipses).
+- type "sfx": give a short Vietnamese onomatopoeia or a 1-2 word meaning.
+- type "box": narration / caption style.
+- Do not add notes or explanations. Return ONLY JSON: a list of {"id": ..., "translation": ...}
+  with exactly one object per input id.
+{glossary}
+Items:
+{items}
+"""
+
+
+def make_gemini_fn(
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+    glossary: list[str] | None = None,
+    chunk_size: int = 120,
+    log_fn: Callable[[str], None] | None = print,
+) -> TranslateFn:
+    """Translate the whole chapter with Gemini (chunked), returning {id: translation}."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    glossary_text = ""
+    if glossary:
+        glossary_text = "- Always use this glossary (Chinese = Vietnamese):\n" + "\n".join(
+            f"  {line}" for line in glossary
+        )
+
+    def _call(items: list[dict[str, str]]) -> dict[str, str]:
+        prompt = GEMINI_PROMPT.replace("{glossary}", glossary_text).replace(
+            "{items}", json.dumps(items, ensure_ascii=False, indent=1)
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.3,
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {"id": {"type": "STRING"}, "translation": {"type": "STRING"}},
+                        "required": ["id", "translation"],
+                    },
+                },
+            },
+        }
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                data = _post_json(url, payload, {"x-goog-api-key": api_key})
+                text = "".join(
+                    part.get("text", "") for part in data["candidates"][0]["content"]["parts"]
+                )
+                return {str(o["id"]): str(o["translation"]).strip() for o in json.loads(text)}
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                last_exc = RuntimeError(f"HTTP {exc.code}: {detail}")
+                if exc.code in (400, 401, 403, 404):
+                    break  # bad key / model: retrying will not help
+            except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as exc:
+                last_exc = exc
+            time.sleep(2.0 * (attempt + 1))
+        raise RuntimeError(f"Gemini request failed: {last_exc}")
+
+    def _translate(entries: list[Entry]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for start in range(0, len(entries), chunk_size):
+            chunk = entries[start : start + chunk_size]
+            items = [{"id": e["id"], "type": e["type"], "text": e["text"]} for e in chunk]
+            if log_fn is not None:
+                log_fn(f"  Gemini ({model}): items {start + 1}-{start + len(chunk)} / {len(entries)}")
+            out.update(_call(items))
+        return out
+
+    return _translate
+
+
+# --------------------------------------------------------------------------- #
+# Translation pipeline
+# --------------------------------------------------------------------------- #
+
+
+def is_translatable(bubble: Entry) -> bool:
+    """Only text that Step 3 erased from the image needs a translation."""
+    return bool(bubble.get("erased", True)) and bool(str(bubble.get("text", "")).strip())
+
+
+def load_entries(doc: dict[str, Any]) -> list[Entry]:
+    """Text regions erased in Step 3 (the ones to translate), in reading order."""
+    return [b for p in doc.get("panels", []) for b in p.get("bubbles", []) if is_translatable(b)]
+
+
+def merge_previous(doc: dict[str, Any], previous: dict[str, Any] | None) -> None:
+    """Carry over translations / review flags from an earlier Step 4 run (matched by id + text)."""
+    if not previous:
+        return
+    old = {b["id"]: b for b in load_entries(previous)}
+    for entry in load_entries(doc):
+        prev = old.get(entry["id"])
+        if prev and prev.get("text") == entry.get("text") and prev.get("translation"):
+            entry["translation"] = prev["translation"]
+            entry["engine"] = prev.get("engine", "")
+            entry["reviewed"] = bool(prev.get("reviewed", False))
+
+
+def translate_document(
+    doc: dict[str, Any],
+    primary: TranslateFn,
+    primary_name: str,
+    fallback: TranslateFn | None = None,
+    fallback_name: str = "",
+    retranslate: bool = False,
+    log_fn: Callable[[str], None] | None = print,
+) -> int:
+    """Fill missing translations in place; returns how many entries were translated."""
+    todo = [e for e in load_entries(doc) if retranslate or not e.get("translation")]
+    if not todo:
+        if log_fn is not None:
+            log_fn("  Everything is already translated (use --retranslate to redo).")
+        return 0
+    done: dict[str, str] = {}
+    engine_of: dict[str, str] = {}
+    try:
+        done = primary(todo)
+        engine_of = {k: primary_name for k in done}
+    except Exception as exc:  # noqa: BLE001 - report and fall back
+        if log_fn is not None:
+            log_fn(f"  [!] {primary_name} failed: {exc}")
+    missing = [e for e in todo if not done.get(e["id"])]
+    if missing and fallback is not None:
+        if log_fn is not None:
+            log_fn(f"  Falling back to {fallback_name} for {len(missing)} entries...")
+        extra = fallback(missing)
+        done.update(extra)
+        engine_of.update({k: fallback_name for k in extra})
+    count = 0
+    for entry in todo:
+        text = done.get(entry["id"], "")
+        if text:
+            entry["translation"] = text
+            entry["engine"] = engine_of.get(entry["id"], "")
+            entry["reviewed"] = False
+            count += 1
+    return count
+
+
+def write_outputs(doc: dict[str, Any], output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / TRANSLATIONS_FILE).write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    lines: list[str] = []
+    for panel in doc.get("panels", []):
+        entries = [b for b in panel.get("bubbles", []) if is_translatable(b)]
+        if not entries:
+            continue
+        lines.append(f"# {panel.get('source', panel.get('filename'))}")
+        for b in entries:
+            mark = "" if b.get("reviewed") else " (draft)"
+            lines.append(f"[{b['id']}] ({b['type']}) {b['text']}")
+            lines.append(f"    -> {b.get('translation', '')}{mark}")
+        lines.append("")
+    (output_dir / "script.txt").write_text("\n".join(lines), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Review window
+# --------------------------------------------------------------------------- #
+
+
+def _readonly_key(event: Any) -> str | None:
+    """Block typing in a Text widget but keep selection, copy and navigation keys."""
+    ctrl = bool(event.state & 0x0004)
+    if ctrl and event.keysym.lower() in {"c", "a", "insert"}:
+        if event.keysym.lower() == "a":
+            event.widget.tag_add("sel", "1.0", "end-1c")
+            return "break"
+        return None
+    if event.keysym in {"Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next",
+                        "Shift_L", "Shift_R", "Control_L", "Control_R", "Tab"}:
+        return None
+    return "break"
+
+
+def review_translations_gui(
+    doc: dict[str, Any],
+    images_dir: Path,
+    retranslate_fn: Callable[[str], str] | None = None,
+    max_display_width: int = 640,
+) -> bool:
+    """Edit translations panel by panel. Returns False if cancelled (edits discarded)."""
+    import tkinter as tk
+    from PIL import Image, ImageTk
+
+    pages = [p for p in doc.get("panels", []) if any(is_translatable(b) for b in p["bubbles"])]
+    if not pages:
+        return True
+
+    root = tk.Tk()
+    root.configure(bg="#222")
+    root.geometry("1360x920")
+    state: dict[str, Any] = {"page": 0, "photo": None, "ok": False, "selected": None, "scale": 1.0}
+    editors: dict[str, tk.Text] = {}
+
+    tk.Label(
+        root,
+        text="Edit the Vietnamese text   |   click a region to jump to its line   |   "
+        "PageUp/PageDown = prev/next panel   |   Ctrl+S = save & finish   |   Esc = cancel",
+        bg="#222",
+        fg="#ddd",
+        font=("Segoe UI", 10),
+    ).pack(side="top", fill="x", pady=4)
+
+    body = tk.Frame(root, bg="#222")
+    body.pack(side="top", fill="both", expand=True)
+    left = tk.Frame(body, bg="#222")
+    left.pack(side="left", fill="both", expand=True)
+    canvas = tk.Canvas(left, bg="#111", highlightthickness=0)
+    vbar = tk.Scrollbar(left, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vbar.set)
+    vbar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
+
+    right = tk.Frame(body, bg="#222", width=620)
+    right.pack(side="right", fill="y")
+    right.pack_propagate(False)
+    title = tk.Label(right, bg="#222", fg="#fff", font=("Segoe UI", 11, "bold"), anchor="w", justify="left")
+    title.pack(side="top", fill="x", padx=8, pady=(4, 6))
+    footer = tk.Frame(right, bg="#222")
+    footer.pack(side="bottom", fill="x", padx=8, pady=8)
+
+    list_canvas = tk.Canvas(right, bg="#222", highlightthickness=0)
+    list_bar = tk.Scrollbar(right, orient="vertical", command=list_canvas.yview)
+    list_canvas.configure(yscrollcommand=list_bar.set)
+    list_bar.pack(side="right", fill="y")
+    list_canvas.pack(side="left", fill="both", expand=True, padx=(8, 0))
+    list_frame = tk.Frame(list_canvas, bg="#222")
+    list_canvas.create_window((0, 0), window=list_frame, anchor="nw", width=580)
+    list_frame.bind("<Configure>", lambda _e: list_canvas.configure(scrollregion=list_canvas.bbox("all")))
+
+    def collect() -> None:
+        """Copy editor contents back into the document (marks changed lines as reviewed)."""
+        for b in pages[state["page"]]["bubbles"]:
+            widget = editors.get(b["id"])
+            if widget is None:
+                continue
+            text = widget.get("1.0", "end").strip()
+            b["translation"] = text
+            b["reviewed"] = True
+
+    def draw_regions() -> None:
+        canvas.delete("region")
+        scale = state["scale"]
+        for b in pages[state["page"]]["bubbles"]:
+            if not is_translatable(b):
+                continue
+            pts = [c * scale for p in b.get("polygon", []) for c in p]
+            if len(pts) < 6:
+                continue
+            sel = b["id"] == state["selected"]
+            tag = f"reg_{b['id']}"
+            canvas.create_polygon(
+                pts,
+                fill="#ffd400" if sel else "#3af",
+                stipple="gray25" if sel else "gray12",
+                outline="#ffd400" if sel else "#3af",
+                width=3 if sel else 2,
+                tags=("region", tag),
+            )
+            x, y = b["bbox"][0] * scale, b["bbox"][1] * scale
+            canvas.create_text(
+                x + 2, max(10, y - 10), text=b["id"], anchor="w",
+                fill="#ffd400" if sel else "#7cf", font=("Segoe UI", 10, "bold"), tags=("region", tag),
+            )
+            canvas.tag_bind(tag, "<Button-1>", lambda _e, bid=b["id"]: select(bid, focus=True))
+
+    def select(bid: str, focus: bool = False) -> None:
+        state["selected"] = bid
+        draw_regions()
+        widget = editors.get(bid)
+        if focus and widget is not None:
+            widget.focus_set()
+            root.update_idletasks()
+            y = widget.winfo_y() / max(1, list_frame.winfo_height())
+            list_canvas.yview_moveto(max(0.0, y - 0.05))
+
+    def render() -> None:
+        page = pages[state["page"]]
+        editors.clear()
+        for child in list_frame.winfo_children():
+            child.destroy()
+
+        img_path = images_dir / page.get("source", page["filename"])
+        with Image.open(img_path) as img:
+            pil = img.convert("RGB")
+        w, h = pil.size
+        scale = min(1.0, max_display_width / w)
+        state["scale"] = scale
+        if scale < 1.0:
+            pil = pil.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        canvas.delete("all")
+        state["photo"] = ImageTk.PhotoImage(pil)
+        canvas.create_image(0, 0, image=state["photo"], anchor="nw")
+        canvas.configure(scrollregion=(0, 0, pil.width, pil.height))
+        canvas.yview_moveto(0)
+
+        entries = [b for b in page["bubbles"] if is_translatable(b)]
+        reviewed = sum(bool(b.get("reviewed")) for b in entries)
+        title.configure(text=f"Panel {state['page'] + 1}/{len(pages)}: {page.get('source')}   ({reviewed}/{len(entries)} reviewed)")
+        root.title(f"Step 4 - review translations - panel {state['page'] + 1}/{len(pages)}")
+
+        for b in entries:
+            box = tk.Frame(list_frame, bg="#2b2b2b", padx=6, pady=4)
+            box.pack(side="top", fill="x", pady=3)
+            head = tk.Frame(box, bg="#2b2b2b")
+            head.pack(fill="x")
+            tk.Label(
+                head, text=f"{b['id']}  [{b['type']}]  {b.get('engine', '')}",
+                bg="#2b2b2b", fg="#9cf", font=("Segoe UI", 9, "bold"),
+            ).pack(side="left")
+            if retranslate_fn is not None:
+                def redo(entry: Entry = b) -> None:
+                    try:
+                        new = retranslate_fn(entry["text"])
+                    except Exception as exc:  # noqa: BLE001
+                        new = f"[error: {exc}]"
+                    widget = editors[entry["id"]]
+                    widget.delete("1.0", "end")
+                    widget.insert("1.0", new)
+
+                tk.Button(head, text="Google", command=redo, font=("Segoe UI", 8)).pack(side="right")
+            # Source text: read-only but selectable (drag / Ctrl+A, then Ctrl+C), plus a Copy button.
+            source = tk.Text(
+                box, height=max(1, -(-len(b["text"]) // 26)), wrap="char", font=("Microsoft YaHei UI", 11),
+                bg="#2b2b2b", fg="#fff", relief="flat", highlightthickness=0, cursor="xterm",
+                selectbackground="#3a6ea5", inactiveselectbackground="#3a6ea5",
+            )
+            source.insert("1.0", b["text"])
+            source.bind("<Key>", _readonly_key)
+            source.bind("<<Paste>>", lambda _e: "break")
+            source.bind("<<Cut>>", lambda _e: "break")
+            source.pack(fill="x", pady=(2, 2))
+
+            def copy_source(text: str = b["text"]) -> None:
+                root.clipboard_clear()
+                root.clipboard_append(text)
+
+            tk.Button(head, text="Copy", command=copy_source, font=("Segoe UI", 8)).pack(side="right", padx=(0, 4))
+            editor = tk.Text(
+                box, height=3, wrap="word", font=("Segoe UI", 11), bg="#1b1b1b", fg="#ffe9a8",
+                insertbackground="#fff", relief="flat", undo=True,
+            )
+            editor.insert("1.0", b.get("translation", ""))
+            editor.pack(fill="x")
+            editor.bind("<FocusIn>", lambda _e, bid=b["id"]: select(bid))
+            editors[b["id"]] = editor
+        state["selected"] = None
+        draw_regions()
+
+    def go(delta: int) -> None:
+        new = state["page"] + delta
+        if 0 <= new < len(pages):
+            collect()
+            state["page"] = new
+            render()
+
+    def finish(_e: Any = None) -> str:
+        collect()
+        state["ok"] = True
+        root.destroy()
+        return "break"
+
+    tk.Button(footer, text="< Prev (PgUp)", command=lambda: go(-1)).pack(side="left", padx=2)
+    tk.Button(footer, text="Next (PgDn) >", command=lambda: go(1)).pack(side="left", padx=2)
+    tk.Button(footer, text="Save & finish (Ctrl+S)", command=finish).pack(side="right", padx=2)
+
+    root.bind_all("<Prior>", lambda _e: go(-1))
+    root.bind_all("<Next>", lambda _e: go(1))
+    root.bind_all("<Control-s>", finish)
+    root.bind("<Escape>", lambda _e: root.destroy())
+    render()
+    root.after(50, root.focus_force)
+    root.mainloop()
+    return bool(state["ok"])
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Step 4: rough-translate Step 3 dialogue and review it.")
+    parser.add_argument("step3_dir", type=Path, help="Step 3 output directory (dialogues.json).")
+    parser.add_argument("-o", "--output", type=Path, default=None, help="Output directory (default: sibling 'step4').")
+    parser.add_argument(
+        "--engine",
+        choices=["auto", "gemini", "google"],
+        default="auto",
+        help="auto = Gemini if GEMINI_API_KEY is set (env or .env), otherwise Google Translate free.",
+    )
+    parser.add_argument("--gemini-model", default=None, help=f"Gemini model (default: env GEMINI_MODEL or {DEFAULT_GEMINI_MODEL}).")
+    parser.add_argument("--target", default="vi", help="Target language code (default: vi).")
+    parser.add_argument(
+        "--glossary", type=Path, default=Path("assets/glossary.txt"),
+        help="Glossary file for Gemini, lines like '宋爵爷 = Tống tước gia' (default: assets/glossary.txt).",
+    )
+    parser.add_argument("--retranslate", action="store_true", help="Translate everything again (drops edits).")
+    parser.add_argument("--review", action="store_true", help="Open the review window after translating.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    load_dotenv()
+    step3_dir: Path = args.step3_dir
+    output_dir: Path = args.output or step3_dir.parent / "step4"
+
+    dialogues_path = step3_dir / "dialogues.json"
+    if not dialogues_path.exists():
+        print(f"{dialogues_path} not found - run Step 3 first.")
+        return 1
+    doc = json.loads(dialogues_path.read_text(encoding="utf-8"))
+    previous_path = output_dir / TRANSLATIONS_FILE
+    previous = json.loads(previous_path.read_text(encoding="utf-8")) if previous_path.exists() else None
+    if not args.retranslate:
+        merge_previous(doc, previous)
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    model = args.gemini_model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    google_fn = make_google_fn(target=args.target)
+    engine = args.engine
+    if engine == "auto":
+        engine = "gemini" if api_key else "google"
+    if engine == "gemini" and not api_key:
+        print("GEMINI_API_KEY is not set (environment or .env) - using Google Translate free.")
+        engine = "google"
+
+    entries = load_entries(doc)
+    print(f"Translating {len(entries)} text regions with {engine}...")
+    if engine == "gemini":
+        glossary = load_glossary(args.glossary)
+        if glossary:
+            print(f"  Using glossary: {args.glossary} ({len(glossary)} entries)")
+        primary = make_gemini_fn(api_key, model=model, glossary=glossary)
+        count = translate_document(doc, primary, f"gemini:{model}", google_fn, "google", args.retranslate)
+    else:
+        count = translate_document(doc, google_fn, "google", retranslate=args.retranslate)
+    write_outputs(doc, output_dir)
+    print(f"  {count} new translations saved to {output_dir / TRANSLATIONS_FILE}")
+
+    if args.review:
+        images_dir = Path(doc.get("source_dir", step3_dir.parent / "step2"))
+        print("Review and edit the translations in the review window...")
+        retranslate_one = lambda text: google_translate_text(text, target=args.target)  # noqa: E731
+        if review_translations_gui(doc, images_dir, retranslate_fn=retranslate_one):
+            write_outputs(doc, output_dir)
+            print(f"Review saved to {output_dir}")
+        else:
+            print("Review cancelled - edits discarded (rough translations are kept).")
+            return 1
+
+    total = len(entries)
+    reviewed = sum(bool(e.get("reviewed")) for e in load_entries(doc))
+    print(f"Step 4 complete: {total} regions, {reviewed} reviewed -> {output_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

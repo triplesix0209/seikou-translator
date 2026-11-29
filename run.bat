@@ -5,7 +5,7 @@ title Seikou Translator - Pipeline
 
 rem Extra arguments (e.g. run.bat --interval 1.0) are passed to Step 1.
 set "STEP1_ARGS=%*"
-set "LAST_STEP=3"
+set "LAST_STEP=4"
 
 set "PY=.venv\Scripts\python.exe"
 if not exist "%PY%" (
@@ -21,6 +21,7 @@ echo ============================================
 echo   Step 1 : capture (auto-scroll screenshots)
 echo   Step 2 : stitch ^& split panels
 echo   Step 3 : pick panels, OCR, confirm ^& erase text in bubbles
+echo   Step 4 : rough translation (Gemini / Google free) + review
 echo ============================================
 echo.
 
@@ -67,7 +68,7 @@ if not exist "result\%CHAP%\*" (
     goto :ask_existing
 )
 echo.
-choice /c 123 /m "Start from step"
+choice /c 1234 /m "Start from step"
 set "FROM=%errorlevel%"
 
 rem ---------------------------------------------------------------- to-step
@@ -76,8 +77,9 @@ if "%FROM%"=="%LAST_STEP%" (
     set "TO=%LAST_STEP%"
     goto :check
 )
-if "%FROM%"=="1" choice /c 123 /m "Run until step"
-if "%FROM%"=="2" choice /c 23 /m "Run until step"
+if "%FROM%"=="1" choice /c 1234 /m "Run until step"
+if "%FROM%"=="2" choice /c 234 /m "Run until step"
+if "%FROM%"=="3" choice /c 34 /m "Run until step"
 set /a "TO=FROM + %errorlevel% - 1"
 
 rem ---------------------------------------------------------------- paths & checks
@@ -86,6 +88,7 @@ set "CHAP_DIR=result\%CHAP%"
 set "RAW_DIR=%CHAP_DIR%\step1"
 set "OUT_DIR=%CHAP_DIR%\step2"
 set "CLEAN_DIR=%CHAP_DIR%\step3"
+set "TRANS_DIR=%CHAP_DIR%\step4"
 
 if %FROM% GEQ 2 if not exist "%RAW_DIR%\capture.json" (
     echo [ERROR] "%RAW_DIR%" has no Step 1 result - start from step 1.
@@ -93,6 +96,10 @@ if %FROM% GEQ 2 if not exist "%RAW_DIR%\capture.json" (
 )
 if %FROM% GEQ 3 if not exist "%OUT_DIR%\panels.json" (
     echo [ERROR] "%OUT_DIR%" has no Step 2 result - start from step 2.
+    goto :end
+)
+if %FROM% GEQ 4 if not exist "%CLEAN_DIR%\dialogues.json" (
+    echo [ERROR] "%CLEAN_DIR%" has no Step 3 result - start from step 3.
     goto :end
 )
 
@@ -103,12 +110,14 @@ echo.
 
 if %FROM% LEQ 1 call :step1 || goto :failed
 if %FROM% LEQ 2 if %TO% GEQ 2 call :step2 || goto :failed
-if %TO% GEQ 3 call :step3 || goto :failed
+if %FROM% LEQ 3 if %TO% GEQ 3 call :step3 || goto :failed
+if %TO% GEQ 4 call :step4 || goto :failed
 
 echo.
 echo ============================================
 echo   DONE! Results are in: %CHAP_DIR%
-if %TO% GEQ 3 echo   Dialogue script: %CLEAN_DIR%\script.txt
+if %TO% EQU 3 echo   Dialogue script: %CLEAN_DIR%\script.txt
+if %TO% GEQ 4 echo   Translation script: %TRANS_DIR%\script.txt
 echo ============================================
 goto :end
 
@@ -138,6 +147,14 @@ echo.
 echo [Step 3] 1) Tick the panels to erase text from (green tick = selected), then press Enter.
 echo          2) Confirm the text regions to erase (click to toggle, Space = preview), then press Enter.
 "%PY%" step3.py "%OUT_DIR%" -o "%CLEAN_DIR%" --select --review
+exit /b %errorlevel%
+
+:step4
+echo.
+echo [Step 4] Rough translation -^> %TRANS_DIR%
+if not defined GEMINI_API_KEY if not exist ".env" echo [Tip] Put GEMINI_API_KEY=... in a .env file for better, context-aware translation (using Google free now).
+echo Then review/edit the translations in the window (Ctrl+S = save ^& finish).
+"%PY%" step4.py "%CLEAN_DIR%" -o "%TRANS_DIR%" --review
 exit /b %errorlevel%
 
 :failed
