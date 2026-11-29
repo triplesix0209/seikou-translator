@@ -256,11 +256,13 @@ def find_vertical_overlap(
     ]
     candidates = [item for item in candidates if item[0] >= 3.0]
     candidates.sort(key=lambda item: item[0], reverse=True)
-    # Also try textured bands near the top of curr_img, so small overlaps are still found.
+    # Also try every textured band near the top of curr_img (top-down), so small overlaps
+    # are still found: when the page scrolled far, only the first few hundred px overlap
+    # and the most textured bands may all sit below that.
     top_limit = max(1, int(curr_h * 0.35) - band_h + 1)
-    top_candidates = [item for item in candidates if item[1] < top_limit]
+    top_candidates = sorted((item for item in candidates if item[1] < top_limit), key=lambda item: item[1])
     chosen: list[int] = []
-    for _, y in candidates[:5] + top_candidates[:4]:
+    for _, y in candidates[:5] + top_candidates:
         if y not in chosen:
             chosen.append(y)
 

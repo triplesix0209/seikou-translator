@@ -252,3 +252,15 @@ def test_capture_stops_and_cuts_at_end_marker(tmp_path: Path) -> None:
     )
     slices = [cv2.cvtColor(cv2.imread(str(out_dir / f)), cv2.COLOR_BGR2RGB) for f in manifest["files"]]
     assert np.array_equal(np.concatenate(slices, axis=0), content)
+
+
+def test_small_overlap_when_busiest_bands_are_below_it() -> None:
+    """A far scroll leaves a small overlap; the most textured bands lie below it and must not hide it."""
+    strip = _make_rich_strip(1820, 300, seed=7)
+    rng = np.random.default_rng(7)
+    # Heavy noise from y=1000 on: in curr_img that starts at y=180, right after the overlap.
+    strip[1000:] = rng.integers(0, 256, size=strip[1000:].shape, dtype=np.uint8)
+    prev_img = strip[0:1000]
+    curr_img = strip[820:1820]  # 180px overlap
+
+    assert find_vertical_overlap(prev_img, curr_img) == 180
