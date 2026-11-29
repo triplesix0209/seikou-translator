@@ -286,7 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=Path,
-        default=Path("output/step2_panels"),
+        default=Path("result/chap01/step2"),
         help="Output directory for extracted panels and panels.json.",
     )
     parser.add_argument(

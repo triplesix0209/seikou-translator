@@ -809,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=Path,
-        default=Path("input/chap01"),
+        default=Path("result/chap01/step1"),
         help="Directory to save trimmed raw slices and capture.json.",
     )
     parser.add_argument(
@@ -900,7 +900,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--panels-output",
         type=Path,
-        default=Path("output/step2_panels"),
+        default=Path("result/chap01/step2"),
         help="Output directory for Step 2 panels when --run-step2 is set.",
     )
     parser.add_argument(

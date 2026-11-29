@@ -27,19 +27,21 @@ rem Strip quotes in case the user typed them
 set "CHAP=%CHAP:"=%"
 if not defined CHAP goto :ask_name
 
-set "RAW_DIR=input\%CHAP%"
-set "OUT_DIR=output\%CHAP%"
+rem Layout: result\<chap>\step1 (screenshots), result\<chap>\step2 (panels), ...
+set "CHAP_DIR=result\%CHAP%"
+set "RAW_DIR=%CHAP_DIR%\step1"
+set "OUT_DIR=%CHAP_DIR%\step2"
 
-if exist "%RAW_DIR%\*" (
+if exist "%CHAP_DIR%\*" (
     echo.
-    echo [!] Folder "%RAW_DIR%" already exists, old files may be overwritten.
+    echo [!] Folder "%CHAP_DIR%" already exists, old files may be overwritten.
     choice /c YN /m "Continue"
     if errorlevel 2 goto :ask_name
 )
 
 echo.
-echo Screenshots will be saved to : %RAW_DIR%
-echo Panels will be saved to      : %OUT_DIR%
+echo Step 1 (screenshots) : %RAW_DIR%
+echo Step 2 (panels)      : %OUT_DIR%
 echo.
 echo Open the chapter in your browser/app and scroll to the TOP of the chapter.
 echo After pressing any key the screen dims: DRAG to select the comic area.
@@ -64,7 +66,7 @@ if errorlevel 1 (
 
 echo.
 echo ============================================
-echo   DONE! Panels are in: %OUT_DIR%
+echo   DONE! Results are in: %CHAP_DIR%
 echo ============================================
 
 :end

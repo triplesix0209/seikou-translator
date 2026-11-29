@@ -60,7 +60,7 @@ Automated Chinese manhua / webtoon translation pipeline on **Windows**, designed
   - `stitch_images_vertically()` normalizes width via Lanczos and concatenates vertically.
   - `detect_gutter_panels()` splits along horizontal uniform gutters (JPEG-noise-tolerant via row std + 98th percentile diff) and reunites panels split across slice boundaries.
   - `detect_contour_panels()` detects bordered grid panels (`ltr` / `rtl`).
-- `README.md`, `requirements.txt`, `.gitignore` (`input/`, `output/`, `.venv/` are gitignored).
+- `README.md`, `requirements.txt`, `.gitignore` (`result/`, `.venv/` are gitignored). Output layout: `result/<chap>/step1/` (trimmed screenshots), `result/<chap>/step2/` (panels + `panels.json`), and each later step writes `result/<chap>/stepN/`.
 
 ### Output Schema Contracts
 
@@ -94,7 +94,7 @@ Panels are saved as `panel_001.png`, `panel_002.png`, ... (plus optional `stitch
   ]
 }
 ```
-> **Note for Step 3+:** Sample real-world data (gitignored, local only) is already available in `input/chap01/`, `input/chap01_clean/`, and `output/chap01/` (`1012px` wide, 7 panels, containing speech bubbles, square narration boxes, vertical/horizontal Chinese text, and SFX like `呼`). Use `output/chap01/` as a real test fixture when developing Step 3.
+> **Note for Step 3+:** Sample real-world data (gitignored, local only) lives under `result/<chap>/` (produced by `run.bat`). Use a chapter's `result/<chap>/step2/` (panels with speech bubbles, narration boxes, vertical/horizontal Chinese text, SFX) as a real test fixture when developing Step 3, and write Step 3 output to `result/<chap>/step3/`.
 
 ---
 
@@ -105,5 +105,5 @@ Panels are saved as `panel_001.png`, `panel_002.png`, ... (plus optional `stitch
   - Default `--scroll-amount` is `1200` (recently doubled from `600` per user request).
   - User's tested capture region excluding the 41px Tencent Comic window header is `--region 1342 43 1012 1347`.
 - **Next Suggested Task (Step 3):**
-  - Input: `output/chap01` (reading `panels.json` + `panel_*.png`).
+  - Input: `result/<chap>/step2` (reading `panels.json` + `panel_*.png`).
   - Goal: Detect text regions & speech bubbles; inside white/uniform speech bubbles, fill cleanly with bubble background color to preserve bubble borders 100%; for text/SFX directly over artwork, use inpainting; export cleaned panels + detected text bounding boxes/masks JSON for Step 4.

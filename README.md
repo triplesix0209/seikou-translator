@@ -13,14 +13,14 @@ python -m venv .venv
 
 ## Chạy nhanh toàn bộ pipeline (khuyên dùng)
 
-Nhấp đúp `run.bat`, nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Ảnh chụp lưu ở `input/<tên>`, panel lưu ở `output/<tên>`. Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+Nhấp đúp `run.bat`, nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), các bước sau sẽ thêm `step3/`, ... Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
 
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
 Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đó chạy:
 
 ```powershell
-.venv\Scripts\python.exe step1.py -o input/chap01 --run-step2 --panels-output output/chap01
+.venv\Scripts\python.exe step1.py -o result/chap01/step1 --run-step2 --panels-output result/chap01/step2
 ```
 
 - Lần đầu chưa truyền `--region`, script sẽ hướng dẫn bạn đưa chuột tới **góc trên-trái** và **góc dưới-phải** của khung truyện để lấy tọa độ (và in ra dãy số `--region LEFT TOP WIDTH HEIGHT` để bạn dùng lại cho các chương sau).
@@ -45,10 +45,10 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 
 ## Chạy Bước 2 riêng (Ghép ảnh & Tách panel)
 
-Nếu bạn đã có sẵn thư mục ảnh raw (ví dụ `input/chap01/`), chạy trực tiếp:
+Nếu bạn đã có sẵn thư mục ảnh raw (ví dụ `result/chap01/step1/`), chạy trực tiếp:
 
 ```powershell
-.venv\Scripts\python.exe step2.py input/chap01 -o output/chap01 --save-stitched
+.venv\Scripts\python.exe step2.py result/chap01/step1 -o result/chap01/step2 --save-stitched
 ```
 
 ### Tùy chọn chính của Bước 2
