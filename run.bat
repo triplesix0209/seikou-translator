@@ -45,7 +45,7 @@ echo Step 2 (panels)      : %OUT_DIR%
 echo.
 echo Open the chapter in your browser/app and scroll to the TOP of the chapter.
 echo After pressing any key the screen dims: DRAG to select the comic area.
-echo (Esc to cancel. While capturing: HOLD Esc or move the mouse to the top-left corner to stop.)
+echo (Right-click to reset, Esc to cancel. While capturing: HOLD Esc or move the mouse to the top-left corner to stop.)
 echo.
 set "MARKER_ARG="
 if exist "assets\end_marker.png" (

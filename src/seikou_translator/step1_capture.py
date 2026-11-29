@@ -83,7 +83,7 @@ def select_region_drag() -> Region:
     import tkinter as tk
 
     vleft, vtop, vwidth, vheight = _virtual_screen_bounds()
-    print("Drag to select the comic area (Esc to cancel)...")
+    print("Drag to select the comic area (right-click to reset, Esc to cancel)...")
 
     root = tk.Tk()
     root.overrideredirect(True)
@@ -128,7 +128,15 @@ def select_region_drag() -> Region:
     def on_cancel(_event: Any = None) -> None:
         root.destroy()
 
+    def on_reset(_event: Any = None) -> None:
+        """Right-click: drop the current rectangle so the user can drag again."""
+        state["start"] = None
+        if state["rect"] is not None:
+            canvas.delete(state["rect"])
+            state["rect"] = None
+
     canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<ButtonPress-3>", on_reset)
     canvas.bind("<B1-Motion>", on_drag)
     canvas.bind("<ButtonRelease-1>", on_release)
     root.bind("<Escape>", on_cancel)
