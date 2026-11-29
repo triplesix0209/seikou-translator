@@ -311,7 +311,7 @@ def review_translations_gui(
     tk.Label(
         root,
         text="Edit the Vietnamese text   |   click a region to jump to its line   |   "
-        "PageUp/PageDown = prev/next panel   |   Ctrl+S = save & finish   |   Esc = cancel",
+        "Left/Right = prev/next panel (Alt+Left/Right while typing)   |   Ctrl+S = save & finish   |   Esc = cancel",
         bg="#222",
         fg="#ddd",
         font=("Segoe UI", 10),
@@ -327,6 +327,7 @@ def review_translations_gui(
     vbar.pack(side="right", fill="y")
     canvas.pack(side="left", fill="both", expand=True)
     canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
+    canvas.bind("<Button-1>", lambda _e: root.focus_set(), add="+")
 
     right = tk.Frame(body, bg="#222", width=620)
     right.pack(side="right", fill="y")
@@ -379,14 +380,14 @@ def review_translations_gui(
                 x + 2, max(10, y - 10), text=b["id"], anchor="w",
                 fill="#ffd400" if sel else "#7cf", font=("Segoe UI", 10, "bold"), tags=("region", tag),
             )
-            canvas.tag_bind(tag, "<Button-1>", lambda _e, bid=b["id"]: select(bid, focus=True))
+            canvas.tag_bind(tag, "<Button-1>", lambda _e, bid=b["id"]: select(bid, scroll=True))
 
-    def select(bid: str, focus: bool = False) -> None:
+    def select(bid: str, scroll: bool = False) -> None:
         state["selected"] = bid
         draw_regions()
         widget = editors.get(bid)
-        if focus and widget is not None:
-            widget.focus_set()
+        if scroll and widget is not None:
+            root.focus_set()  # keep arrow keys for panel navigation; click the box to edit
             root.update_idletasks()
             y = widget.winfo_y() / max(1, list_frame.winfo_height())
             list_canvas.yview_moveto(max(0.0, y - 0.05))
@@ -477,10 +478,24 @@ def review_translations_gui(
         root.destroy()
         return "break"
 
-    tk.Button(footer, text="< Prev (PgUp)", command=lambda: go(-1)).pack(side="left", padx=2)
-    tk.Button(footer, text="Next (PgDn) >", command=lambda: go(1)).pack(side="left", padx=2)
+    tk.Button(footer, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
+    tk.Button(footer, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
     tk.Button(footer, text="Save & finish (Ctrl+S)", command=finish).pack(side="right", padx=2)
 
+    def arrow(delta: int) -> None:
+        # While typing in a translation box the arrows move the cursor instead.
+        if root.focus_get() in editors.values():
+            return
+        go(delta)
+
+    def alt_arrow(delta: int) -> str:
+        go(delta)
+        return "break"
+
+    root.bind_all("<Left>", lambda _e: arrow(-1))
+    root.bind_all("<Right>", lambda _e: arrow(1))
+    root.bind_all("<Alt-Left>", lambda _e: alt_arrow(-1))
+    root.bind_all("<Alt-Right>", lambda _e: alt_arrow(1))
     root.bind_all("<Prior>", lambda _e: go(-1))
     root.bind_all("<Next>", lambda _e: go(1))
     root.bind_all("<Control-s>", finish)

@@ -98,7 +98,7 @@ Kết quả trong `result/<chap>/step3/`:
   GEMINI_MODEL=gemini-flash-latest
   ```
 - `--glossary` (mặc định `assets/glossary.txt` nếu có): bảng thuật ngữ cho Gemini, mỗi dòng `宋爵爷 = Tống tước gia`.
-- `--review`: Cửa sổ kiểm tra từng panel: bên trái là panel gốc, bên phải là từng câu tiếng Trung + ô sửa bản dịch. Bấm vào vùng trên ảnh để nhảy tới câu đó. Câu gốc chọn được bằng chuột để copy (hoặc nút `Copy`), nút `Google` để dịch lại riêng câu đó. `PageUp/PageDown` chuyển panel, `Ctrl+S` lưu và hoàn tất, `Esc` hủy (bỏ các sửa đổi, bản dịch sơ vẫn giữ).
+- `--review`: Cửa sổ kiểm tra từng panel: bên trái là panel gốc, bên phải là từng câu tiếng Trung + ô sửa bản dịch. Bấm vào vùng trên ảnh để nhảy tới câu đó. Câu gốc chọn được bằng chuột để copy (hoặc nút `Copy`), nút `Google` để dịch lại riêng câu đó. `←/→` chuyển panel (khi đang gõ trong ô bản dịch thì dùng `Alt+←/→` hoặc `PageUp/PageDown`; bấm vào ảnh để thoát khỏi ô gõ), `Ctrl+S` lưu và hoàn tất, `Esc` hủy (bỏ các sửa đổi, bản dịch sơ vẫn giữ).
 - Bản dịch đã sửa được giữ lại ở các lần chạy sau (chỉ dịch câu mới/câu có OCR thay đổi). `--retranslate` để dịch lại toàn bộ.
 
 Kết quả trong `result/<chap>/step4/`:
