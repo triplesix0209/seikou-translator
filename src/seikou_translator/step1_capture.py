@@ -1217,13 +1217,9 @@ def main(argv: list[str] | None = None) -> int:
             cx, cy = region[0] + region[2] // 2, region[1] + region[3] // 2
             elevated, title = window_needs_admin(cx, cy)
             if elevated:
-                print(
-                    f"[ERROR] The window under the capture area ({title or 'unknown'}) runs as administrator.
-"
-                    "        Windows blocks scrolling it from a normal console, so the capture would stay on one page.
-"
-                    "        Close this window and start run.bat with right-click > 'Run as administrator'."
-                )
+                print(f"[ERROR] The window under the capture area ({title or 'unknown'}) runs as administrator.")
+                print("        Windows blocks scrolling it from a normal console, so the capture would stay on one page.")
+                print("        Close this window and start run.bat with right-click > 'Run as administrator'.")
                 return 2
 
         end_marker = None

@@ -37,6 +37,7 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 - Ảnh được ghi ra đĩa ngay trong lúc chụp. Nhấn `Esc` (ở bất kỳ cửa sổ nào) để dừng chụp ngay; phần đã chụp vẫn được lưu.
 - `--select-mode drag|cursor` (mặc định `drag`): `drag` = rê chuột lên cửa sổ để tự nhận vùng (giống ShareX: click để chọn, lăn chuột để đổi giữa vùng trong/ngoài, ví dụ chỉ vùng nội dung hay cả cửa sổ), hoặc kéo chuột vẽ khung bằng tay (chuột phải để chọn lại, Esc để hủy); `cursor` = cách cũ, đưa chuột tới 2 góc rồi nhấn Enter.
 - `--scroll-method wheel|pagedown|down|drag` (mặc định `wheel`): Cách cuộn trang. `drag` = click rồi kéo lên như vuốt điện thoại (dùng cho app Android như Androws/腾讯动漫, vốn bỏ qua lăn chuột và phím). Với `wheel`, nếu trang không nhúc nhích thì tự chuyển sang `drag`.
+- **Androws chạy với quyền Administrator**: Windows chặn thao tác cuộn từ chương trình chạy quyền thường, nên phải chạy `run.bat` bằng chuột phải > *Run as administrator*. Step 1 tự phát hiện trường hợp này và dừng kèm thông báo.
 - `--scroll-amount 1200`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
 - `--interval 0.15`: Thời gian chờ tối thiểu sau mỗi lần cuộn (sau đó tự chờ tới khi màn hình đứng yên).
 - `--delay 3.0`: Thời gian đếm ngược (giây) trước khi bắt đầu chụp.

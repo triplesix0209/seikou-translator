@@ -135,6 +135,7 @@ rem ---------------------------------------------------------------- steps
 echo [Step 1] Screenshots -^> %RAW_DIR%
 echo Open the chapter in your browser/app and scroll to the TOP of the chapter.
 echo After pressing any key the screen dims: hover a window and CLICK to take it (mouse wheel = inner/outer area), or DRAG to select the comic area by hand.
+echo If the reader app runs as administrator (e.g. Androws), run.bat must be started with 'Run as administrator' too.
 echo (Right-click to reset, Esc to cancel. While capturing: press Esc or move the mouse to the top-left corner to stop.)
 set "MARKER_ARG="
 if exist "assets\end_marker.png" set "MARKER_ARG=--end-marker assets\end_marker.png"
