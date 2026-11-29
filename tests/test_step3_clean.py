@@ -220,3 +220,32 @@ def test_clean_erases_lettering_but_keeps_drawings_inside_the_bubble() -> None:
 
     assert np.all(out[125:146, 145:356] == 255)  # lettering repainted with the bubble color
     assert np.array_equal(out[255:345, 205:295], img[255:345, 205:295])  # the face is untouched
+
+
+def test_second_ocr_pass_finds_short_text_missed_on_the_full_panel() -> None:
+    """'哦?' alone in a big bubble: the full-panel OCR misses it, the cropped bubble reads it."""
+    from seikou_translator.step3_clean import rescue_missed_lines, _is_noise
+
+    rng = np.random.default_rng(9)
+    img = rng.integers(20, 120, size=(700, 600, 3), dtype=np.uint8)
+    cv2.ellipse(img, (300, 250), (180, 150), 0, 0, 360, (0, 0, 0), 4)
+    cv2.ellipse(img, (300, 250), (176, 146), 0, 0, 360, (255, 255, 255), -1)
+    _draw_glyphs(img, 270, 230, 330, 270)
+    calls = []
+
+    def fake_ocr(image: np.ndarray) -> list[TextLine]:
+        calls.append(image.shape)
+        if image.shape[:2] == img.shape[:2]:
+            return [_line("腾讯动漫", 480, 20, 590, 50)]  # the full panel: only the watermark
+        # The bubble crop: text where it is in the crop (crop starts 10px before the bubble).
+        scale = 2.0 if min(image.shape[:2]) < 300 else 1.0
+        ox, oy = 300 - 176 - 10, 250 - 146 - 10  # white area starts inside the 4px outline
+        x0, y0, x1, y1 = (int((v - o) * scale) for v, o in ((270, ox), (230, oy), (330, ox), (270, oy)))
+        return [_line("哦？", x0, y0, x1, y1)]
+
+    lines = fake_ocr(img)
+    assert _is_noise(lines[0], 0.6)  # the watermark is never a text region
+    extra = rescue_missed_lines(img, lines, fake_ocr)
+    assert [(t.text, t.rect) for t in extra] == [("哦？", (270, 230, 330, 270))]
+    bubbles = detect_bubbles(img, lines + extra)
+    assert [(b.kind, b.text) for b in bubbles] == [("bubble", "哦？")]

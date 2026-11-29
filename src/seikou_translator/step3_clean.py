@@ -300,6 +300,21 @@ def _has_cjk(text: str) -> bool:
 WATERMARK_CHARS = set("腾讯动漫")
 
 
+def _on_bubble_paper(image_rgb: np.ndarray, rect: tuple[int, int, int, int], ring: int = 8) -> bool:
+    """True if the text sits on flat bright 'paper' (a bubble), not on artwork."""
+    h, w = image_rgb.shape[:2]
+    x0, y0, x1, y1 = rect
+    ox0, oy0, ox1, oy1 = max(0, x0 - ring), max(0, y0 - ring), min(w, x1 + ring), min(h, y1 + ring)
+    outer = np.zeros((h, w), dtype=bool)
+    outer[oy0:oy1, ox0:ox1] = True
+    outer[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)] = False
+    px = image_rgb[outer]
+    if px.size == 0:
+        return False
+    gray = px.astype(np.float32).mean(axis=1)
+    return float(np.median(gray)) >= 215 and float(np.mean(gray >= 200)) >= 0.8
+
+
 def rescue_missed_lines(
     image_rgb: np.ndarray,
     lines: list[TextLine],
@@ -308,6 +323,7 @@ def rescue_missed_lines(
     min_area_ratio: float = 0.003,
     max_area_ratio: float = 0.5,
     min_score: float = 0.6,
+    max_glyph: int = 80,
 ) -> list[TextLine]:
     """Second OCR pass on bubbles the whole-panel OCR found no text in.
 
@@ -318,10 +334,21 @@ def rescue_missed_lines(
     h, w = image_rgb.shape[:2]
     labels, stats = _bright_components(image_rgb, bright_threshold)
     centers = []
+    known_rects = []
     for line in lines:
         if not _is_noise(line, min_score):
             x0, y0, x1, y1 = line.rect
             centers.append(((x0 + x1) / 2, (y0 + y1) / 2))
+            known_rects.append((x0, y0, x1, y1))
+
+    def overlaps_known(r: tuple[int, int, int, int]) -> bool:
+        area = max(1, (r[2] - r[0]) * (r[3] - r[1]))
+        for k in known_rects:
+            ix = max(0, min(r[2], k[2]) - max(r[0], k[0]))
+            iy = max(0, min(r[3], k[3]) - max(r[1], k[1]))
+            if ix * iy >= 0.5 * area:
+                return True
+        return False
     extra: list[TextLine] = []
     for label in range(1, len(stats)):
         x, y, bw, bh, area = (int(v) for v in stats[label])
@@ -348,10 +375,16 @@ def rescue_missed_lines(
             mx0, my0, mx1, my1 = mapped.rect
             cx, cy = (mx0 + mx1) / 2, (my0 + my1) / 2
             inside = x <= cx <= x + bw and y <= cy <= y + bh
-            duplicate = any(abs(cx - ox) < 10 and abs(cy - oy) < 10 for ox, oy in centers)
-            if inside and not duplicate and not _is_noise(mapped, min_score):
+            duplicate = overlaps_known(mapped.rect)
+            # Dialogue lettering is small; a "glyph" hundreds of px tall is OCR reading a
+            # white shape in the artwork as one big character.
+            glyph_ok = min(mx1 - mx0, my1 - my0) <= max_glyph
+            if (
+                inside and not duplicate and glyph_ok and not _is_noise(mapped, min_score)
+                and _on_bubble_paper(image_rgb, mapped.rect)
+            ):
                 extra.append(mapped)
-                centers.append((cx, cy))
+                known_rects.append(mapped.rect)
     return extra
 
 
