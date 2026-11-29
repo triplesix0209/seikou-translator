@@ -164,3 +164,35 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
     assert len(manifest["panels"]) == 2
     assert (out_dir / "panel_001.png").exists()
     assert (out_dir / "panel_002.png").exists()
+
+
+def _crossed_black_band(height: int, width: int) -> np.ndarray:
+    """Black gutter with bright vertical strokes (lightning) crossing it, ~10% of the width."""
+    band = np.zeros((height, width, 3), dtype=np.uint8)
+    for x in (40, 150, 260):
+        band[:, x : x + 10] = (230, 120, 255)
+    return band
+
+
+def test_long_panel_is_split_on_gutter_crossed_by_art() -> None:
+    width = 300
+    white = np.full((30, width, 3), 255, dtype=np.uint8)
+    normal = [_make_textured_block(200, width, (150, 150, 150), seed=s) for s in range(3)]
+    # A normal-height panel with a dark crossed band inside must stay whole (dark scene).
+    dark_scene = np.concatenate(
+        [_make_textured_block(70, width, (120, 90, 160), 20), _crossed_black_band(60, width),
+         _make_textured_block(70, width, (120, 90, 160), 21)], axis=0)
+    # Two panels glued by a crossed black gutter: the strict test can't split them.
+    glued = np.concatenate(
+        [_make_textured_block(300, width, (120, 90, 160), 30), _crossed_black_band(60, width),
+         _make_textured_block(300, width, (120, 90, 160), 31)], axis=0)
+    parts = [normal[0], white, dark_scene, white, normal[1], white, glued, white, normal[2]]
+    strip = np.concatenate(parts, axis=0)
+
+    boxes = detect_gutter_panels(strip)
+
+    heights = [h for _, _, _, h in boxes]
+    assert heights == [200, 200, 200, 300, 300, 200]
+    glued_top = 3 * 200 + 3 * 30
+    assert boxes[3][1] == glued_top
+    assert boxes[4][1] == glued_top + 360

@@ -332,6 +332,40 @@ def _make_default_grab_fn() -> Callable[[Region], np.ndarray]:
     return _grab
 
 
+def focus_window_at(x: int, y: int) -> bool:
+    """Bring the top-level window under screen point (x, y) to the foreground (Windows).
+
+    After the region overlay closes, focus goes back to the console, so wheel/key
+    events would reach the console instead of the browser. Returns True on success.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+        hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if not hwnd:
+            return False
+        root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
+        if not root:
+            return False
+        if user32.GetForegroundWindow() == root:
+            return True
+        # Windows only lets the foreground process hand focus away; a synthetic Alt
+        # tap lifts that restriction for SetForegroundWindow.
+        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
+        user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
+        user32.SetForegroundWindow(root)
+        return bool(user32.GetForegroundWindow() == root)
+    except Exception:
+        return False
+
+
 def _make_default_scroll_fn(
     region: Region,
     scroll_method: str,
@@ -349,9 +383,11 @@ def _make_default_scroll_fn(
     pyautogui.PAUSE = 0
     cx = region[0] + region[2] // 2
     cy = region[1] + region[3] // 2
-
     def _scroll(amount: int | None = None) -> None:
         pyautogui.moveTo(cx, cy)
+        # Cheap no-op when the page window is already in front; re-focuses it if the
+        # console (or anything else) took focus back.
+        focus_window_at(cx, cy)
         if scroll_method == "wheel":
             # Many pages/apps only honour ONE notch per wheel event (and some ignore
             # huge deltas entirely), so send the amount as a burst of single notches.

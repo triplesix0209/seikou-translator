@@ -129,7 +129,68 @@ def detect_gutter_panels(
     if not panels and height > 0 and not np.all(is_uniform):
         panels.append((0, 0, width, height))
 
-    return panels
+    return split_long_panels(stitched, panels, min_panel_height=min_panel_height)
+
+
+def _find_loose_gutters(
+    crop: np.ndarray,
+    min_bg_fraction: float = 0.8,
+    color_tol: int = 12,
+    min_gutter_height: int = 40,
+    max_gap: int = 12,
+    dark_max: float = 30.0,
+    light_min: float = 225.0,
+) -> list[tuple[int, int]]:
+    """Find black/white gutter bands that art (lightning, speed lines...) crosses.
+
+    A row counts when most of its pixels share the row's median color and that color
+    is near black or near white. Short interruptions (<= max_gap rows) are bridged.
+    """
+    a = crop.astype(np.int16)
+    med = np.median(a, axis=1, keepdims=True)
+    frac = (np.abs(a - med).max(axis=2) <= color_tol).mean(axis=1)
+    lum = med[:, 0, :].mean(axis=1)
+    mask = (frac >= min_bg_fraction) & ((lum <= dark_max) | (lum >= light_min))
+    runs = _find_true_runs(mask)
+    merged: list[tuple[int, int]] = []
+    for start, end in runs:
+        if merged and start - merged[-1][1] <= max_gap:
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return [(s, e) for s, e in merged if e - s >= min_gutter_height]
+
+
+def split_long_panels(
+    stitched: np.ndarray,
+    panels: list[BBox],
+    long_factor: float = 2.2,
+    min_panel_height: int = 80,
+) -> list[BBox]:
+    """Split panels much taller than usual along loosely-uniform black/white gutters.
+
+    Strict gutter detection misses gutters that art crosses; the looser test is only
+    applied to unusually long panels so dark scenes elsewhere are never cut.
+    """
+    if len(panels) < 3:
+        return panels
+    median_h = float(np.median([h for _, _, _, h in panels]))
+    result: list[BBox] = []
+    for x, y, w, h in panels:
+        if h <= long_factor * median_h:
+            result.append((x, y, w, h))
+            continue
+        cuts = [
+            (s, e)
+            for s, e in _find_loose_gutters(stitched[y : y + h, x : x + w])
+            if s >= min_panel_height and h - e >= min_panel_height
+        ]
+        top = 0
+        for s, e in cuts + [(h, h)]:
+            if s - top >= min_panel_height:
+                result.append((x, y + top, w, s - top))
+            top = e
+    return result
 
 
 def _sort_boxes_reading_order(boxes: list[BBox], reading_order: str) -> list[BBox]:
