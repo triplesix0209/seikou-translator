@@ -345,8 +345,13 @@ def rescue_missed_lines(
                 score=line.score,
                 polygon=[[int(round(px / scale)) + x0, int(round(py / scale)) + y0] for px, py in line.polygon],
             )
-            if not _is_noise(mapped, min_score):
+            mx0, my0, mx1, my1 = mapped.rect
+            cx, cy = (mx0 + mx1) / 2, (my0 + my1) / 2
+            inside = x <= cx <= x + bw and y <= cy <= y + bh
+            duplicate = any(abs(cx - ox) < 10 and abs(cy - oy) < 10 for ox, oy in centers)
+            if inside and not duplicate and not _is_noise(mapped, min_score):
                 extra.append(mapped)
+                centers.append((cx, cy))
     return extra
 
 
