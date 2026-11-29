@@ -134,7 +134,7 @@ rem ---------------------------------------------------------------- steps
 :step1
 echo [Step 1] Screenshots -^> %RAW_DIR%
 echo Open the chapter in your browser/app and scroll to the TOP of the chapter.
-echo After pressing any key the screen dims: DRAG to select the comic area.
+echo After pressing any key the screen dims: hover a window and CLICK to take it (mouse wheel = inner/outer area), or DRAG to select the comic area by hand.
 echo (Right-click to reset, Esc to cancel. While capturing: HOLD Esc or move the mouse to the top-left corner to stop.)
 set "MARKER_ARG="
 if exist "assets\end_marker.png" set "MARKER_ARG=--end-marker assets\end_marker.png"

@@ -77,13 +77,103 @@ def _virtual_screen_bounds() -> Region:
     return (0, 0, int(width), int(height))
 
 
+WindowEntry = tuple[Region, list[Region]]  # (top-level rect, descendant rects)
+
+
+def list_window_regions(min_size: int = 60) -> list[WindowEntry]:
+    """List visible top-level windows (front to back) with their child-window rects (Windows).
+
+    Child windows matter: e.g. a browser's page-content widget excludes tabs/address bar.
+    Rects are physical pixels (call enable_windows_dpi_awareness first).
+    """
+    if sys.platform != "win32":
+        return []
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
+    enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def rect_of(hwnd: Any, top_level: bool) -> Region | None:
+        r = wintypes.RECT()
+        ok = False
+        if top_level:
+            # Extended frame bounds skip the invisible resize borders of Win10/11 windows.
+            ok = dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) == 0
+        if not ok and not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        w, h = r.right - r.left, r.bottom - r.top
+        if w < min_size or h < min_size:
+            return None
+        return (int(r.left), int(r.top), int(w), int(h))
+
+    def is_cloaked(hwnd: Any) -> bool:
+        cloaked = ctypes.c_int(0)
+        dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return bool(cloaked.value)
+
+    entries: list[WindowEntry] = []
+
+    def on_top(hwnd: Any, _lp: Any) -> bool:
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or is_cloaked(hwnd):
+            return True
+        top = rect_of(hwnd, top_level=True)
+        if top is None:
+            return True
+        children: list[Region] = []
+
+        def on_child(child: Any, _lp2: Any) -> bool:
+            if user32.IsWindowVisible(child):
+                rc = rect_of(child, top_level=False)
+                if rc is not None:
+                    children.append(rc)
+            return True
+
+        user32.EnumChildWindows(hwnd, enum_proc_t(on_child), 0)
+        entries.append((top, children))
+        return True
+
+    try:
+        user32.EnumWindows(enum_proc_t(on_top), 0)  # z-order: front to back
+    except Exception:
+        return []
+    return entries
+
+
+def _contains(rect: Region, x: int, y: int) -> bool:
+    left, top, w, h = rect
+    return left <= x < left + w and top <= y < top + h
+
+
+def window_candidates_at(windows: list[WindowEntry], x: int, y: int) -> list[Region]:
+    """Rects under (x, y) in the front-most window, smallest (innermost) first."""
+    for top, children in windows:
+        if not _contains(top, x, y):
+            continue
+        inner = {c for c in children if _contains(c, x, y)}
+        inner.discard(top)
+        ordered = sorted(inner, key=lambda r: r[2] * r[3])
+        return ordered + [top]
+    return []
+
+
 def select_region_drag() -> Region:
-    """Pick a capture region by click-dragging a rectangle on a dimmed full-screen overlay."""
+    """Pick a capture region on a dimmed full-screen overlay.
+
+    Hover highlights the window (or inner child window, e.g. a browser's page area)
+    under the cursor, like ShareX; click to take it, mouse wheel to switch between
+    inner/outer windows. Click-drag still draws a rectangle by hand.
+    """
     enable_windows_dpi_awareness()
     import tkinter as tk
 
     vleft, vtop, vwidth, vheight = _virtual_screen_bounds()
-    print("Drag to select the comic area (right-click to reset, Esc to cancel)...")
+    # Snapshot windows before the overlay exists, so the overlay itself is not listed.
+    windows = list_window_regions()
+    print(
+        "Hover a window and CLICK to capture it (mouse wheel = inner/outer area), "
+        "or DRAG to select by hand. Right-click to reset, Esc to cancel..."
+    )
 
     root = tk.Tk()
     root.overrideredirect(True)
@@ -95,7 +185,44 @@ def select_region_drag() -> Region:
     canvas = tk.Canvas(root, bg="black", highlightthickness=0, cursor="crosshair")
     canvas.pack(fill="both", expand=True)
 
-    state: dict[str, Any] = {"start": None, "rect": None, "result": None}
+    state: dict[str, Any] = {
+        "start": None, "rect": None, "result": None,
+        "hover": [], "hover_idx": 0, "hover_rect": None, "hover_point": None,
+    }
+
+    def clip(rect: Region) -> Region:
+        left, top, w, h = rect
+        x1, y1 = max(left, vleft), max(top, vtop)
+        x2, y2 = min(left + w, vleft + vwidth), min(top + h, vtop + vheight)
+        return (x1, y1, max(0, x2 - x1), max(0, y2 - y1))
+
+    def draw_hover() -> None:
+        if state["hover_rect"] is not None:
+            canvas.delete(state["hover_rect"])
+            state["hover_rect"] = None
+        if not state["hover"] or state["start"] is not None:
+            return
+        left, top, w, h = clip(state["hover"][state["hover_idx"]])
+        x, y = left - vleft, top - vtop
+        state["hover_rect"] = canvas.create_rectangle(
+            x, y, x + w, y + h, outline="#00c8ff", width=4, fill="white"
+        )
+
+    def on_motion(event: Any) -> None:
+        if state["start"] is not None:
+            return
+        cands = window_candidates_at(windows, int(event.x_root), int(event.y_root))
+        if cands != state["hover"]:
+            state["hover"] = cands
+            state["hover_idx"] = 0
+            draw_hover()
+
+    def on_wheel(event: Any) -> None:
+        if not state["hover"]:
+            return
+        step = 1 if event.delta > 0 else -1  # wheel up = bigger (outer) area
+        state["hover_idx"] = max(0, min(len(state["hover"]) - 1, state["hover_idx"] + step))
+        draw_hover()
 
     def on_press(event: Any) -> None:
         state["start"] = (event.x_root, event.y_root, event.x, event.y)
@@ -110,6 +237,9 @@ def select_region_drag() -> Region:
             return
         _, _, cx, cy = state["start"]
         canvas.coords(state["rect"], cx, cy, event.x, event.y)
+        if state["hover_rect"] is not None:
+            canvas.delete(state["hover_rect"])
+            state["hover_rect"] = None
 
     def on_release(event: Any) -> None:
         if state["start"] is None:
@@ -119,8 +249,18 @@ def select_region_drag() -> Region:
         left, top = min(x1, x2), min(y1, y2)
         width, height = abs(x2 - x1), abs(y2 - y1)
         if width < 10 or height < 10:
-            # Too small (probably a stray click) - let the user try again.
+            # A click (not a drag): take the highlighted window, if any.
             state["start"] = None
+            if state["rect"] is not None:
+                canvas.delete(state["rect"])
+                state["rect"] = None
+            if state["hover"]:
+                picked = clip(state["hover"][state["hover_idx"]])
+                if picked[2] >= 10 and picked[3] >= 10:
+                    state["result"] = picked
+                    root.destroy()
+                    return
+            draw_hover()
             return
         state["result"] = (int(left), int(top), int(width), int(height))
         root.destroy()
@@ -134,7 +274,10 @@ def select_region_drag() -> Region:
         if state["rect"] is not None:
             canvas.delete(state["rect"])
             state["rect"] = None
+        draw_hover()
 
+    canvas.bind("<Motion>", on_motion)
+    canvas.bind("<MouseWheel>", on_wheel)
     canvas.bind("<ButtonPress-1>", on_press)
     canvas.bind("<ButtonPress-3>", on_reset)
     canvas.bind("<B1-Motion>", on_drag)
@@ -763,7 +906,16 @@ def capture_scrolling_region(
                 if unchanged_count >= patience:
                     log("  Page stopped scrolling -> assuming end of chapter.")
                     break
-                log(f"  Page unchanged, retrying scroll ({unchanged_count}/{patience})...")
+                if adaptive:
+                    # Some apps (e.g. Android emulators) ignore tiny wheel scrolls, so
+                    # retrying the same amount would stay stuck forever: scroll more.
+                    notches = max(1, round(current_amount / WHEEL_NOTCH))
+                    current_amount = min(notches * 2, MAX_NOTCHES) * WHEEL_NOTCH
+                log(
+                    f"  Page unchanged, retrying scroll ({unchanged_count}/{patience})"
+                    + (f" with {current_amount // WHEEL_NOTCH} notches" if adaptive else "")
+                    + "..."
+                )
                 if retry_wait > 0:
                     sleep_fn(retry_wait)
             else:

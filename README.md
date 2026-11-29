@@ -35,7 +35,7 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 - `--end-marker ẢNH`: Ảnh chụp thanh cuối chap (vd thanh 点赞/已收藏 của Tencent). Thấy thanh này thì dừng và cắt bỏ mọi thứ bên dưới. `run.bat` tự dùng `assets/end_marker.png` nếu có.
 - `--max-wait 1.5`: Thời gian tối đa chờ trang đứng yên sau mỗi lần cuộn. `--no-adaptive`: tắt tự canh độ cuộn.
 - Ảnh được ghi ra đĩa ngay trong lúc chụp. Nhấn giữ `Esc` để dừng sớm.
-- `--select-mode drag|cursor` (mặc định `drag`): `drag` = kéo chuột vẽ khung trên màn hình (chuột phải để chọn lại, Esc để hủy); `cursor` = cách cũ, đưa chuột tới 2 góc rồi nhấn Enter.
+- `--select-mode drag|cursor` (mặc định `drag`): `drag` = rê chuột lên cửa sổ để tự nhận vùng (giống ShareX: click để chọn, lăn chuột để đổi giữa vùng trong/ngoài, ví dụ chỉ vùng nội dung hay cả cửa sổ), hoặc kéo chuột vẽ khung bằng tay (chuột phải để chọn lại, Esc để hủy); `cursor` = cách cũ, đưa chuột tới 2 góc rồi nhấn Enter.
 - `--scroll-method wheel|pagedown|down` (mặc định `wheel`): Cách cuộn trang.
 - `--scroll-amount 1200`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
 - `--interval 0.15`: Thời gian chờ tối thiểu sau mỗi lần cuộn (sau đó tự chờ tới khi màn hình đứng yên).

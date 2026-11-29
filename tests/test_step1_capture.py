@@ -14,6 +14,7 @@ from seikou_translator.step1_capture import (
     crop_static_vertical_margins,
     find_vertical_overlap,
     trim_overlapping_frames,
+    window_candidates_at,
 )
 from seikou_translator.step2_panels import process_chapter
 
@@ -264,3 +265,46 @@ def test_small_overlap_when_busiest_bands_are_below_it() -> None:
     curr_img = strip[820:1820]  # 180px overlap
 
     assert find_vertical_overlap(prev_img, curr_img) == 180
+
+
+def test_window_candidates_pick_front_window_innermost_first() -> None:
+    browser = ((0, 0, 1000, 800), [(0, 80, 1000, 720), (0, 0, 1000, 80), (0, 0, 1000, 800)])
+    behind = ((0, 0, 1920, 1080), [])
+    windows = [browser, behind]  # front to back
+
+    # Inside the page area: page widget first, then the whole browser window.
+    assert window_candidates_at(windows, 500, 400) == [(0, 80, 1000, 720), (0, 0, 1000, 800)]
+    # Outside the browser: falls through to the window behind it.
+    assert window_candidates_at(windows, 1500, 400) == [(0, 0, 1920, 1080)]
+    assert window_candidates_at(windows, 3000, 3000) == []
+
+
+def test_capture_escalates_scroll_when_small_scrolls_are_ignored(tmp_path: Path) -> None:
+    """Apps that ignore tiny wheel scrolls must not stall the capture at 1 notch."""
+    width, win_h = 240, 200
+    strip = _make_rich_strip(1500, width, seed=88)
+    state = {"y": 0}
+
+    def fake_grab(_region: Region) -> np.ndarray:
+        return strip[state["y"] : state["y"] + win_h].copy()
+
+    def fake_scroll(amount: int) -> None:
+        if amount < 3 * 120:  # fewer than 3 notches: ignored, like an Android emulator
+            return
+        state["y"] = min(len(strip) - win_h, state["y"] + amount // 4)
+
+    out_dir = tmp_path / "cap"
+    manifest = capture_scrolling_region(
+        region=(0, 0, width, win_h),
+        output_dir=out_dir,
+        interval=0.0,
+        delay=0.0,
+        grab_fn=fake_grab,
+        scroll_fn=fake_scroll,
+        sleep_fn=lambda _t: None,
+        adaptive=True,
+        log_fn=None,
+    )
+
+    slices = [np.asarray(cv2.cvtColor(cv2.imread(str(out_dir / f)), cv2.COLOR_BGR2RGB)) for f in manifest["files"]]
+    assert np.array_equal(np.concatenate(slices, axis=0), strip)
