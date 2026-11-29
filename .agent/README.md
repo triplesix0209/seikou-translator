@@ -14,8 +14,8 @@ Automated Chinese manhua / webtoon translation pipeline on **Windows**, designed
 | --- | --- | --- | --- |
 | **Step 1** | **Done** | Auto-scroll screen capture, static header/footer removal, vertical overlap trimming | `step1.py` / `src/seikou_translator/step1_capture.py` |
 | **Step 2** | **Done** | Vertical image stitching & panel splitting (`gutter` or `contour` mode) | `step2.py` / `src/seikou_translator/step2_panels.py` |
-| **Step 3** | **Next / TODO** | Text detection & cleaning while preserving white speech bubbles (white/median fill inside bubbles + inpainting for SFX/text on artwork) | `step3.py` / `src/seikou_translator/step3_clean.py` (proposed) |
-| **Step 4** | **TODO** | Chinese OCR + Raw Translation (Pass 1) into structured JSON per panel/bubble | `step4.py` / `src/seikou_translator/step4_ocr_translate.py` (proposed) |
+| **Step 3** | **Done** | Panel picker (tkinter), RapidOCR Chinese OCR, bubble/box detection (flat bright region around text), bubble interior repaint, dialogue export (`dialogues.json` + `script.txt` + `debug/`) | `step3.py` / `src/seikou_translator/step3_clean.py` |
+| **Step 4** | **TODO** | Raw Translation (Pass 1) filling `translation` in Step 3's `dialogues.json` (OCR is already done in Step 3) | `step4.py` / `src/seikou_translator/step4_ocr_translate.py` (proposed) |
 | **Step 5** | **TODO** | Chapter-level Re-translation / Polishing (Pass 2 with glossary, pronoun & tone consistency) + optional typesetting | `step5.py` / `src/seikou_translator/step5_polish.py` (proposed) |
 
 ---
@@ -39,7 +39,7 @@ Automated Chinese manhua / webtoon translation pipeline on **Windows**, designed
   ```powershell
   $env:PYTHONPATH="src"; .venv\Scripts\python.exe -m pytest -v
   ```
-  Currently **11/11 tests pass** (`6` in `test_step1_capture.py`, `5` in `test_step2_panels.py`).
+  Run the suite after every change (`tests/test_step1_capture.py`, `tests/test_step2_panels.py`, `tests/test_step3_clean.py`).
 - **Python 3.14 Compatibility Note:**
   Before choosing heavy ML/OCR/inpainting libraries for Steps 3–5 (e.g. PyTorch, PaddlePaddle, ONNX Runtime, LaMa, manga-image-translator), verify whether Windows `cp314` (or `abi3`) wheels exist. Prefer lightweight `onnxruntime` / `opencv` / Vision LLM APIs if PyTorch/PaddlePaddle lacks Python 3.14 wheels.
 
@@ -94,6 +94,28 @@ Panels are saved as `panel_001.png`, `panel_002.png`, ... (plus optional `stitch
   ]
 }
 ```
+#### Step 3 Output (`result/<chap>/step3/`)
+`selection.json` (`keep`/`drop` lists), `review.json` (`{bubble_id: erase_bool}` from the `--review` window), cleaned `panel_XXX.png`, `script.txt`, `debug/*.jpg`, and `dialogues.json`:
+```json
+{
+  "source_dir": "result/chap407/step2",
+  "panels": [
+    {
+      "index": 1, "filename": "panel_003.png", "source": "panel_003.png", "size": [1014, 1246],
+      "bubbles": [
+        {
+          "id": "p003_b01", "type": "bubble", "text": "宋爵爷，那是个天阶高手，...", "translation": "",
+          "vertical": false, "bbox": [x, y, w, h], "text_bbox": [x, y, w, h],
+          "polygon": [[x, y], "..."], "fill_color": [255, 255, 255], "erased": true,
+          "lines": [{ "text": "宋爵爷，那是个", "score": 0.998, "polygon": [[x, y], "..."] }]
+        }
+      ]
+    }
+  ]
+}
+```
+`type`: `bubble` / `box` (repainted with `fill_color` when erased), `sfx` / `text` (on artwork; kept by default, inpainted if the user marks them for erasing). `erased` reflects the user's review decision.
+
 > **Note for Step 3+:** Sample real-world data (gitignored, local only) lives under `result/<chap>/` (produced by `run.bat`). Use a chapter's `result/<chap>/step2/` (panels with speech bubbles, narration boxes, vertical/horizontal Chinese text, SFX) as a real test fixture when developing Step 3, and write Step 3 output to `result/<chap>/step3/`.
 
 ---

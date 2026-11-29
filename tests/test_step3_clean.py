@@ -1,0 +1,161 @@
+"""Tests for Step 3: bubble detection, text cleaning and dialogue export (OCR is faked)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from seikou_translator.step3_clean import (
+    TextLine,
+    detect_bubbles,
+    list_panels,
+    load_selection,
+    process_panels,
+    save_selection,
+)
+
+
+def _line(text: str, x0: int, y0: int, x1: int, y1: int, score: float = 0.99) -> TextLine:
+    return TextLine(text=text, score=score, polygon=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+
+def _draw_glyphs(img: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> None:
+    """Draw fake dark glyphs with gaps between them (like real characters)."""
+    for x in range(x0 + 4, x1 - 14, 26):
+        cv2.rectangle(img, (x, y0 + 8), (x + 12, y1 - 8), (10, 10, 10), -1)
+
+
+def _make_panel() -> tuple[np.ndarray, list[TextLine]]:
+    """Dark textured art with: one bubble holding 2 paragraphs, one box, one SFX, one noise."""
+    rng = np.random.default_rng(0)
+    img = rng.integers(20, 120, size=(600, 500, 3), dtype=np.uint8)
+    # A soft bright glow in the artwork (gradient) - must NOT be treated as a bubble.
+    yy, xx = np.mgrid[0:600, 0:500]
+    glow = np.clip(255 - np.hypot(xx - 400, yy - 480) * 2.2, 0, 255).astype(np.uint8)
+    img = np.maximum(img, glow[..., None])
+
+    cv2.ellipse(img, (220, 160), (170, 120), 0, 0, 360, (0, 0, 0), 4)
+    cv2.ellipse(img, (220, 160), (166, 116), 0, 0, 360, (255, 255, 255), -1)
+    cv2.rectangle(img, (20, 420), (220, 500), (250, 250, 250), -1)
+
+    lines = []
+    # Paragraph 1 (two lines) and paragraph 2 (far below) inside the same bubble.
+    for text, (x0, y0, x1, y1) in [("你好世界", (120, 80, 300, 110)), ("再见", (120, 112, 220, 142)),
+                                   ("第二段", (150, 215, 290, 245))]:
+        _draw_glyphs(img, x0, y0, x1, y1)
+        lines.append(_line(text, x0, y0, x1, y1))
+    _draw_glyphs(img, 40, 445, 200, 475)
+    lines.append(_line("旁白", 40, 445, 200, 475))
+    lines.append(_line("呼", 380, 300, 470, 400))  # big SFX on artwork
+    lines.append(_line("mm", 360, 470, 380, 485, score=0.65))  # OCR noise on the glow
+    return img, lines
+
+
+def test_detect_bubbles_groups_splits_and_classifies() -> None:
+    img, lines = _make_panel()
+    bubbles = detect_bubbles(img, lines)
+    by_text = {b.text: b for b in bubbles}
+
+    assert set(by_text) == {"你好世界再见", "第二段", "旁白", "呼"}
+    assert by_text["你好世界再见"].kind == "bubble"
+    assert by_text["第二段"].kind == "bubble"
+    assert by_text["旁白"].kind == "box"
+    assert by_text["呼"].kind == "sfx" and by_text["呼"].mask is None
+    # The two paragraphs share one bubble but get separate, non-overlapping regions.
+    a, b = by_text["你好世界再见"].mask, by_text["第二段"].mask
+    assert a is not None and b is not None and not np.any(a & b)
+
+
+def test_process_panels_cleans_text_and_writes_dialogues(tmp_path: Path) -> None:
+    img, lines = _make_panel()
+    panels_dir = tmp_path / "step2"
+    panels_dir.mkdir()
+    Image.fromarray(img).save(panels_dir / "panel_001.png")
+    Image.fromarray(img).save(panels_dir / "panel_002.png")
+    (panels_dir / "panels.json").write_text(
+        json.dumps({"panels": [{"filename": "panel_001.png"}, {"filename": "panel_002.png"}]}),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "step3"
+    manifest = process_panels(
+        panels_dir, out_dir, keep=["panel_002.png"], ocr_fn=lambda _img: lines, log_fn=None
+    )
+
+    assert [p["source"] for p in manifest["panels"]] == ["panel_002.png"]
+    entries = manifest["panels"][0]["bubbles"]
+    assert [e["id"] for e in entries] == ["p002_b01", "p002_b02", "p002_b03", "p002_b04"]
+    assert all(e["translation"] == "" for e in entries)
+
+    cleaned = np.asarray(Image.open(out_dir / "panel_002.png").convert("RGB"))
+    # Text inside the bubble/box is gone, the bubble outline and the art glow are untouched.
+    assert cleaned[90:105, 130:290].min() > 240
+    assert cleaned[450:470, 50:190].min() > 240
+    assert np.array_equal(cleaned[160, 50:54], img[160, 50:54])  # outline at x~50
+    assert np.array_equal(cleaned[440:600, 300:500], img[440:600, 300:500])
+
+    saved = json.loads((out_dir / "dialogues.json").read_text(encoding="utf-8"))
+    assert saved == manifest
+    script = (out_dir / "script.txt").read_text(encoding="utf-8")
+    assert "[p002_b01] (bubble) 你好世界再见" in script
+    assert (out_dir / "debug" / "panel_002.jpg").exists()
+
+
+def test_selection_roundtrip(tmp_path: Path) -> None:
+    panels = ["panel_001.png", "panel_002.png", "panel_003.png"]
+    path = tmp_path / "selection.json"
+    assert load_selection(path, panels) is None
+    save_selection(path, panels, ["panel_003.png", "panel_001.png"])
+    assert load_selection(path, panels) == ["panel_001.png", "panel_003.png"]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["drop"] == ["panel_002.png"]
+
+
+def test_list_panels_uses_manifest_order(tmp_path: Path) -> None:
+    for name in ["panel_002.png", "panel_010.png", "stitched.png"]:
+        Image.new("RGB", (4, 4)).save(tmp_path / name)
+    assert list_panels(tmp_path) == ["panel_002.png", "panel_010.png"]
+    (tmp_path / "panels.json").write_text(
+        json.dumps({"panels": [{"filename": "panel_010.png"}, {"filename": "panel_002.png"}]}),
+        encoding="utf-8",
+    )
+    assert list_panels(tmp_path) == ["panel_010.png", "panel_002.png"]
+
+
+def test_review_decisions_are_applied_and_remembered(tmp_path: Path) -> None:
+    img, lines = _make_panel()
+    panels_dir = tmp_path / "step2"
+    panels_dir.mkdir()
+    Image.fromarray(img).save(panels_dir / "panel_001.png")
+    out_dir = tmp_path / "step3"
+
+    def review(results) -> bool:
+        for bubble in results[0].bubbles:
+            if bubble.text == "旁白":
+                bubble.erase = False  # user says: this one was detected by mistake
+            if bubble.text == "呼":
+                bubble.erase = True  # and this SFX should be erased after all
+        return True
+
+    manifest = process_panels(panels_dir, out_dir, ocr_fn=lambda _img: lines, review_fn=review, log_fn=None)
+    assert manifest is not None
+    erased = {e["text"]: e["erased"] for e in manifest["panels"][0]["bubbles"]}
+    assert erased == {"你好世界再见": True, "第二段": True, "旁白": False, "呼": True}
+
+    cleaned = np.asarray(Image.open(out_dir / "panel_001.png").convert("RGB"))
+    assert np.array_equal(cleaned[440:480, 30:210], img[440:480, 30:210])  # box text kept
+    assert not np.array_equal(cleaned[300:400, 380:470], img[300:400, 380:470])  # SFX inpainted
+    assert "[kept]" in (out_dir / "script.txt").read_text(encoding="utf-8")
+
+    # Next run without review reuses the saved decisions.
+    again = process_panels(panels_dir, out_dir, ocr_fn=lambda _img: lines, log_fn=None)
+    assert {e["text"]: e["erased"] for e in again["panels"][0]["bubbles"]} == erased
+
+    # Cancelling the review writes nothing new.
+    assert process_panels(panels_dir, tmp_path / "x", ocr_fn=lambda _img: lines,
+                          review_fn=lambda _r: False, log_fn=None) is None
+    assert not (tmp_path / "x" / "dialogues.json").exists()

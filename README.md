@@ -3,6 +3,7 @@
 Pipeline dịch manhua/webtoon từng bước. Hiện tại đã triển khai:
 - **Bước 1:** Tự động cuộn màn hình, chụp ảnh vùng đọc truyện và cắt bỏ phần ảnh chồng lấn (*overlap*).
 - **Bước 2:** Ghép dọc các ảnh và tách thành từng panel riêng lẻ.
+- **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch.
 
 ## Cài đặt môi trường
 
@@ -13,7 +14,7 @@ python -m venv .venv
 
 ## Chạy nhanh toàn bộ pipeline (khuyên dùng)
 
-Nhấp đúp `run.bat`, nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), các bước sau sẽ thêm `step3/`, ... Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+Nhấp đúp `run.bat`, chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào**. Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
 
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
@@ -63,6 +64,24 @@ Nếu bạn đã có sẵn thư mục ảnh raw (ví dụ `result/chap01/step1/`
 - `--format png|jpg|webp`: Định dạng ảnh đầu ra.
 
 Kết quả đầu ra của Bước 2 gồm các file `panel_001.png`, `panel_002.png`, ... và file `panels.json` lưu tọa độ `[x, y, w, h]` của từng panel để dùng cho các bước sau (xóa chữ, OCR, dịch).
+
+## Chạy Bước 3 riêng (Chọn panel, OCR & Xóa chữ)
+
+```powershell
+.venv\Scripts\python.exe step3.py result/chap01/step2 --select --review
+```
+
+- `--select`: Mở cửa sổ chọn panel sẽ xóa chữ. Bấm vào ảnh để tick/bỏ tick (**tick xanh = panel được xử lý**, panel không tick bị bỏ qua), `Shift`+bấm để áp dụng cho cả đoạn, `Enter` để tiếp tục. Lựa chọn lưu ở `step3/selection.json` và được dùng lại ở lần chạy sau (kể cả khi không có `--select`).
+- `--review`: Mở cửa sổ xác nhận vùng chữ sẽ xóa, từng panel một. Bấm vào vùng (hoặc ô tick bên phải) để đổi xóa/giữ: đỏ = sẽ xóa, xám nét đứt = giữ nguyên. `←/→` chuyển panel, `Space` xem trước kết quả, `Enter` hoàn tất, `Esc` hủy (không ghi gì). Lựa chọn lưu ở `step3/review.json` và dùng lại ở lần chạy sau.
+- Mặc định: bóng thoại và khung dẫn truyện được đánh dấu xóa; SFX/chữ vẽ trên tranh để giữ. Nếu bật xóa cho SFX thì dùng inpaint OpenCV (chất lượng trung bình).
+- `--clean-sfx`: Đánh dấu xóa sẵn cả SFX/chữ trên tranh.
+- OCR dùng RapidOCR (mô hình PaddleOCR tiếng Trung, chạy offline trên CPU).
+
+Kết quả trong `result/<chap>/step3/`:
+- `panel_XXX.png`: panel đã xóa chữ trong bóng thoại / khung dẫn truyện (giữ nguyên viền bóng).
+- `dialogues.json`: mỗi vùng chữ có `id` (vd `p003_b01`), `type` (`bubble`, `box`, `sfx`, `text`), `text`, `translation` (để trống cho bước dịch), `bbox`/`polygon` của bóng, `text_bbox`, `fill_color`, `vertical`, `erased` (đã xóa hay giữ) và từng dòng OCR kèm độ tin cậy.
+- `script.txt`: kịch bản dạng `[p003_b01] (bubble) 宋爵爷，...` để đọc/dịch nhanh.
+- `debug/panel_XXX.jpg`: ảnh gốc có khoanh vùng + id từng bóng để kiểm tra (xanh lá = bóng thoại, cam = khung, đỏ = SFX, vàng = chữ trên tranh).
 
 ## Chạy test
 
