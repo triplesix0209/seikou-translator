@@ -137,6 +137,8 @@ class Override:
     dx: int = 0
     dy: int = 0
     line_spacing: float | None = None
+    width: int | None = None  # manual text box size (image px); None = fit the bubble shape
+    height: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {"dx": self.dx, "dy": self.dy}
@@ -144,10 +146,15 @@ class Override:
             data["size"] = self.size
         if self.line_spacing is not None:
             data["line_spacing"] = round(self.line_spacing, 2)
+        if self.width is not None and self.height is not None:
+            data["width"], data["height"] = int(self.width), int(self.height)
         return data
 
     def is_default(self) -> bool:
-        return self.size is None and not self.dx and not self.dy and self.line_spacing is None
+        return (
+            self.size is None and not self.dx and not self.dy and self.line_spacing is None
+            and self.width is None and self.height is None
+        )
 
 
 def wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> list[str]:
@@ -265,6 +272,9 @@ def layout_text(
                 return Layout(size, lines, (float(cx), float(cy)), line_h, box=box)
         return None
 
+    if override is not None and override.width and override.height:
+        return _layout_in_box(text, font_path, override, (float(cx), float(cy)), line_spacing, min_size, max_size)
+
     fracs = (1.0, 0.92, 0.84, 0.76, 0.68, 0.6)
     result: Layout | None = None
     if override is not None and override.size is not None:
@@ -298,12 +308,95 @@ def layout_text(
     return result
 
 
+def _layout_in_box(
+    text: str,
+    font_path: str,
+    override: Override,
+    auto_center: tuple[float, float],
+    line_spacing: float,
+    min_size: int,
+    max_size: int,
+) -> Layout:
+    """Lay text out in the user-sized box (centred on the auto centre + offset).
+
+    Lines wrap at the box width; the font is the largest size whose block fits the box,
+    or the manual size if one is set (then ``overflow`` tells whether it fits).
+    """
+    bw, bh = max(10, int(override.width or 10)), max(10, int(override.height or 10))
+    cx, cy = auto_center[0] + override.dx, auto_center[1] + override.dy
+    box = (int(round(cx - bw / 2)), int(round(cy - bh / 2)), bw, bh)
+
+    def fits(size: int) -> tuple[list[str], bool]:
+        font = _font(font_path, size)
+        lines = wrap_text(text, font, bw)
+        widest = max((font.getlength(t) for t in lines), default=0.0)
+        return lines, widest <= bw and size * line_spacing * len(lines) <= bh
+
+    if override.size is not None:
+        lines, ok = fits(override.size)
+        return Layout(override.size, lines, (cx, cy), override.size * line_spacing, overflow=not ok, box=box)
+    for size in range(max(min_size, min(max_size * 2, int(bh / line_spacing))), min_size - 1, -1):
+        lines, ok = fits(size)
+        if ok:
+            return Layout(size, lines, (cx, cy), size * line_spacing, box=box)
+    lines, _ = fits(min_size)
+    return Layout(min_size, lines, (cx, cy), min_size * line_spacing, overflow=True, box=box)
+
+
+def _relative_luminance(rgb: Any) -> float:
+    def channel(c: float) -> float:
+        c /= 255.0
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (channel(float(v)) for v in rgb[:3])
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(a: Any, b: Any) -> float:
+    """WCAG contrast ratio between two RGB colors (1 = same, 21 = black on white)."""
+    la, lb = _relative_luminance(a), _relative_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+MIN_TEXT_CONTRAST = 3.0
+
+
 def _text_colors(entry: Entry) -> tuple[tuple[int, int, int], tuple[int, int, int] | None, int]:
+    """Lettering color for a region: keep the original text color when it reads well on the bubble."""
     fill = entry.get("fill_color")
     if entry.get("type") in ("bubble", "box") and fill:
+        original = entry.get("text_color")
+        if original and contrast_ratio(original, fill) >= MIN_TEXT_CONTRAST:
+            return (int(original[0]), int(original[1]), int(original[2])), None, 0
         lum = 0.299 * fill[0] + 0.587 * fill[1] + 0.114 * fill[2]
         return ((0, 0, 0), None, 0) if lum >= 128 else ((255, 255, 255), None, 0)
     return (0, 0, 0), (255, 255, 255), 3  # text on artwork: black with a white outline
+
+
+def fill_missing_text_colors(doc: dict[str, Any], original_dir: Path | None) -> None:
+    """Older Step 3 output has no text_color: measure it from the original (Step 2) panels."""
+    from seikou_translator.step3_clean import estimate_text_color
+
+    if original_dir is None or not original_dir.is_dir():
+        return
+    for panel in doc.get("panels", []):
+        todo = [
+            b for b in panel.get("bubbles", [])
+            if b.get("fill_color") and b.get("type") in ("bubble", "box") and "text_color" not in b
+        ]
+        path = original_dir / str(panel.get("source", panel.get("filename", "")))
+        if not todo or not path.is_file():
+            continue
+        with Image.open(path) as img:
+            original = np.asarray(img.convert("RGB"), dtype=np.uint8)
+        for b in todo:
+            rects = []
+            for ln in b.get("lines", []):
+                pts = np.asarray(ln.get("polygon") or [], dtype=np.int32)
+                if pts.size:
+                    rects.append((int(pts[:, 0].min()), int(pts[:, 1].min()), int(pts[:, 0].max()), int(pts[:, 1].max())))
+            color = estimate_text_color(original, rects, b["fill_color"]) if rects else None
+            b["text_color"] = list(color) if color else None
 
 
 def render_panel(
@@ -373,7 +466,10 @@ def load_overrides(path: Path) -> dict[str, Override]:
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
     return {
-        k: Override(size=v.get("size"), dx=int(v.get("dx", 0)), dy=int(v.get("dy", 0)), line_spacing=v.get("line_spacing"))
+        k: Override(
+            size=v.get("size"), dx=int(v.get("dx", 0)), dy=int(v.get("dy", 0)), line_spacing=v.get("line_spacing"),
+            width=v.get("width"), height=v.get("height"),
+        )
         for k, v in data.items()
     }
 
@@ -404,6 +500,24 @@ def load_jobs(doc: dict[str, Any], cleaned_dir: Path) -> list[PanelJob]:
 # --------------------------------------------------------------------------- #
 
 
+HANDLE = 5  # half size of a resize handle (screen px)
+MIN_BOX = 20  # smallest text box (image px)
+HANDLE_CURSORS = {
+    "nw": "size_nw_se", "se": "size_nw_se", "ne": "size_ne_sw", "sw": "size_ne_sw",
+    "n": "sb_v_double_arrow", "s": "sb_v_double_arrow", "e": "sb_h_double_arrow", "w": "sb_h_double_arrow",
+}
+
+
+def handle_points(box: tuple[float, float, float, float]) -> dict[str, tuple[float, float]]:
+    """Positions of the 8 resize handles (corners + edge midpoints) of an x, y, w, h box."""
+    x, y, w, h = box
+    mx, my = x + w / 2, y + h / 2
+    return {
+        "nw": (x, y), "n": (mx, y), "ne": (x + w, y), "e": (x + w, my),
+        "se": (x + w, y + h), "s": (mx, y + h), "sw": (x, y + h), "w": (x, my),
+    }
+
+
 def review_layout_gui(
     jobs: list[PanelJob],
     style: dict[str, Any],
@@ -427,7 +541,7 @@ def review_layout_gui(
 
     tk.Label(
         root,
-        text="Click a text = select   |   drag = move   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   R = reset   |   "
+        text="Click a text = select   |   drag = move   |   drag yellow handles = resize box   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   R = reset   |   "
         "B = show/hide boxes   |   Left/Right = panel   |   Ctrl+S = save   |   Esc = cancel",
         bg="#222", fg="#ddd", font=("Segoe UI", 10),
     ).pack(side="top", fill="x", pady=4)
@@ -594,6 +708,10 @@ def review_layout_gui(
                 color = "#ffd400" if sel else ("#ff3b3b" if lay.overflow else "#3af")
                 canvas.create_rectangle(x - 3, y - 3, x + bw + 3, y + bh + 3, outline=color,
                                         width=3 if sel else 1, dash=() if sel else (4, 3))
+            if sel:
+                for hx, hy in handle_points((x - 3, y - 3, bw + 6, bh + 6)).values():
+                    canvas.create_rectangle(hx - HANDLE, hy - HANDLE, hx + HANDLE, hy + HANDLE,
+                                            fill="#ffd400", outline="#000")
         place_centered(canvas, state, pil.width, pil.height)
         canvas.yview_moveto(y_view)
         root.title(f"Step 5 - typesetting - panel {state['page'] + 1}/{len(pages)}")
@@ -618,6 +736,8 @@ def review_layout_gui(
                 + (f"{ov.line_spacing:.2f}  (this text, [ / ] to change)" if ov.line_spacing is not None
                    else f"{float(style.get('line_spacing', DEFAULT_LINE_SPACING)):.2f}  (global, [ / ] for this text)"),
                 f"Offset: dx={ov.dx}, dy={ov.dy}",
+                (f"Text box: {ov.width} x {ov.height}  (manual, R = auto)" if ov.width and ov.height
+                 else "Text box: auto (drag the yellow handles to resize)"),
             ]
         else:
             lines.append("Click a text block to adjust or edit it.")
@@ -676,12 +796,65 @@ def review_layout_gui(
                 best = entry["id"]
         return best
 
+    def to_image(event: Any) -> tuple[float, float]:
+        return ((canvas.canvasx(event.x) - state.get("ox", 0)) / state["scale"],
+                canvas.canvasy(event.y) / state["scale"])
+
+    def handle_at(event: Any) -> str | None:
+        """Which resize handle of the selected box is under the mouse, if any."""
+        lay = state["layouts"].get(state["sel"]) if state["sel"] else None
+        if lay is None:
+            return None
+        x, y = to_image(event)
+        bx, by, bw, bh = lay.box
+        pad = 3 / state["scale"]
+        reach = (HANDLE + 3) / state["scale"]
+        for name, (hx, hy) in handle_points((bx - pad, by - pad, bw + 2 * pad, bh + 2 * pad)).items():
+            if abs(x - hx) <= reach and abs(y - hy) <= reach:
+                return name
+        return None
+
     def on_press(event: Any) -> None:
+        handle = handle_at(event)
+        if handle:
+            lay = state["layouts"][state["sel"]]
+            ov = overrides.setdefault(state["sel"], Override())
+            state["resize"] = (handle, to_image(event), lay.box, ov.dx, ov.dy)
+            state["drag"] = None
+            return
+        state["resize"] = None
         state["sel"] = hit(event)
         state["drag"] = (event.x, event.y) if state["sel"] else None
         render()
 
+    def on_resize(event: Any) -> None:
+        handle, (mx0, my0), (bx, by, bw, bh), dx0, dy0 = state["resize"]
+        mx, my = to_image(event)
+        x0, y0, x1, y1 = float(bx), float(by), float(bx + bw), float(by + bh)
+        if "w" in handle:
+            x0 = min(x1 - MIN_BOX, x0 + mx - mx0)
+        if "e" in handle:
+            x1 = max(x0 + MIN_BOX, x1 + mx - mx0)
+        if "n" in handle:
+            y0 = min(y1 - MIN_BOX, y0 + my - my0)
+        if "s" in handle:
+            y1 = max(y0 + MIN_BOX, y1 + my - my0)
+        ov = overrides.setdefault(state["sel"], Override())
+        ov.width, ov.height = int(round(x1 - x0)), int(round(y1 - y0))
+        # The box is centred on (auto centre + offset): move the offset with the box centre.
+        ov.dx = int(round(dx0 + (x0 + x1) / 2 - (bx + bw / 2)))
+        ov.dy = int(round(dy0 + (y0 + y1) / 2 - (by + bh / 2)))
+        render()
+
+    def on_hover(event: Any) -> None:
+        cursor = HANDLE_CURSORS.get(handle_at(event) or "", "fleur")
+        if str(canvas.cget("cursor")) != cursor:
+            canvas.configure(cursor=cursor)
+
     def on_motion(event: Any) -> None:
+        if state.get("resize"):
+            on_resize(event)
+            return
         if not state["drag"] or not state["sel"]:
             return
         px, py = state["drag"]
@@ -736,6 +909,8 @@ def review_layout_gui(
 
     canvas.bind("<ButtonPress-1>", on_press)
     canvas.bind("<B1-Motion>", on_motion)
+    canvas.bind("<ButtonRelease-1>", lambda _e: state.update(resize=None, drag=None))
+    canvas.bind("<Motion>", on_hover)
     canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
     bind_recenter(canvas, state)
     canvas.bind("<Control-MouseWheel>", lambda e: change_size(1 if e.delta > 0 else -1))
@@ -879,6 +1054,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.font is not None or not style.get("font") or not Path(style["font"]).exists():
         style["font"] = str(find_font(args.font))
 
+    source_dir = doc.get("source_dir")
+    fill_missing_text_colors(doc, Path(source_dir) if source_dir else step4_dir.parent / "step2")
     jobs = load_jobs(doc, cleaned_dir)
     total = sum(len(j.entries) for j in jobs)
     untranslated = sum(

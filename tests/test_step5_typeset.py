@@ -223,3 +223,57 @@ def test_review_edits_are_saved_back_to_step4(tmp_path: Path, monkeypatch) -> No
     assert main([str(chap / "step4"), "--font", FONT, "--review"]) == 1
     saved = json.loads((chap / "step4" / "translations.json").read_text(encoding="utf-8"))
     assert saved["panels"][0]["bubbles"][0]["translation"] == "Bản dịch đã sửa"
+
+
+def test_text_color_follows_original_lettering_when_readable(tmp_path: Path) -> None:
+    from seikou_translator.step5_typeset import _text_colors, fill_missing_text_colors
+
+    pink, black, white = [204, 41, 94], [0, 0, 0], [255, 255, 255]
+    # Pink text on a black bubble: keep pink.
+    assert _text_colors({"type": "bubble", "fill_color": black, "text_color": pink})[0] == (204, 41, 94)
+    # Original color too close to the bubble color: fall back to black/white for readability.
+    assert _text_colors({"type": "bubble", "fill_color": black, "text_color": [40, 10, 20]})[0] == (255, 255, 255)
+    assert _text_colors({"type": "bubble", "fill_color": white, "text_color": [235, 235, 235]})[0] == (0, 0, 0)
+    # No measured color (old data): black/white by bubble brightness.
+    assert _text_colors({"type": "bubble", "fill_color": black})[0] == (255, 255, 255)
+
+    # Old Step 3 output without text_color: measured from the original Step 2 panel.
+    img = np.zeros((200, 300, 3), dtype=np.uint8)
+    for x in range(60, 220, 30):
+        cv2.rectangle(img, (x, 80), (x + 14, 120), tuple(pink), -1)
+    (tmp_path / "step2").mkdir()
+    Image.fromarray(img).save(tmp_path / "step2" / "panel_001.png")
+    entry = {"id": "p001_b01", "type": "bubble", "fill_color": black,
+             "lines": [{"text": "x", "polygon": [[55, 75], [235, 75], [235, 125], [55, 125]]}]}
+    doc = {"panels": [{"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]}]}
+    fill_missing_text_colors(doc, tmp_path / "step2")
+    assert entry["text_color"] == pink
+
+
+def test_manual_text_box_size_controls_wrapping_and_font(tmp_path: Path) -> None:
+    img, entry = _bubble_panel()
+    from seikou_translator.step5_typeset import region_mask
+
+    mask = region_mask(entry, img.shape[:2])
+    text = entry["translation"]
+    auto = layout_text(text, mask, FONT)
+    narrow = layout_text(text, mask, FONT, Override(width=120, height=200))
+    wide = layout_text(text, mask, FONT, Override(width=380, height=200))
+
+    # The box is exactly what the user set, centred where the auto text was.
+    assert narrow.box[2:] == (120, 200)
+    assert abs(narrow.center[0] - auto.center[0]) < 1 and abs(narrow.center[1] - auto.center[1]) < 1
+    # A narrower box wraps into more lines; every line fits the box width.
+    assert len(narrow.lines) > len(wide.lines)
+    font = _font(FONT, narrow.size)
+    assert all(font.getlength(line) <= 120 for line in narrow.lines)
+    assert narrow.size * 1.0 * len(narrow.lines) <= 200 and not narrow.overflow
+    # Offsets move the manual box too; a forced size that cannot fit is flagged.
+    moved = layout_text(text, mask, FONT, Override(width=120, height=200, dx=30, dy=-10))
+    assert moved.box[0] == narrow.box[0] + 30 and moved.box[1] == narrow.box[1] - 10
+    assert layout_text(text, mask, FONT, Override(width=60, height=40, size=40)).overflow
+
+    path = tmp_path / "overrides.json"
+    save_overrides(path, {"a": Override(width=150, height=90, dx=4)})
+    loaded = load_overrides(path)["a"]
+    assert (loaded.width, loaded.height, loaded.dx) == (150, 90, 4)

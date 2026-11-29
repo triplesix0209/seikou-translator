@@ -349,6 +349,36 @@ def _bright_components(image_rgb: np.ndarray, threshold: int) -> tuple[np.ndarra
     return labels, stats
 
 
+def estimate_text_color(
+    image_rgb: np.ndarray,
+    rects: list[tuple[int, int, int, int]],
+    fill: tuple[int, int, int] | list[int],
+    min_distance: float = 60.0,
+) -> tuple[int, int, int] | None:
+    """Color of the original lettering inside ``rects`` (x0, y0, x1, y1) on a bubble of ``fill``.
+
+    Takes the pixels that differ most from the bubble color (the glyph cores, not the
+    anti-aliased edges) and returns their median color, or None if there is no text.
+    """
+    h, w = image_rgb.shape[:2]
+    fill_arr = np.asarray(fill, dtype=np.float32)
+    samples = []
+    for x0, y0, x1, y1 in rects:
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 > x0 and y1 > y0:
+            samples.append(image_rgb[y0:y1, x0:x1].reshape(-1, 3))
+    if not samples:
+        return None
+    px = np.concatenate(samples).astype(np.float32)
+    dist = np.linalg.norm(px - fill_arr, axis=1)
+    px, dist = px[dist >= min_distance], dist[dist >= min_distance]
+    if len(px) < 20:
+        return None
+    core = px[dist >= np.percentile(dist, 60)]
+    color = np.median(core, axis=0)
+    return (int(color[0]), int(color[1]), int(color[2]))
+
+
 def _flat_region_around(
     image_rgb: np.ndarray,
     rect: tuple[int, int, int, int],
@@ -846,6 +876,14 @@ def write_results(
                     "text_bbox": list(bubble.text_bbox),
                     "polygon": bubble.polygon,
                     "fill_color": list(bubble.fill_color) if bubble.fill_color else None,
+                    "text_color": (
+                        list(color)
+                        if bubble.fill_color
+                        and (color := estimate_text_color(
+                            result.image, [ln.rect for ln in bubble.lines], bubble.fill_color
+                        ))
+                        else None
+                    ),
                     "erased": bool(bubble.erase),
                     "lines": [
                         {"text": ln.text, "score": round(ln.score, 3), "polygon": ln.polygon}
