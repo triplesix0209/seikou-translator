@@ -227,3 +227,76 @@ def test_long_panel_split_never_cuts_through_a_speech_bubble() -> None:
     for _, y, _, h in inside:  # ...but no panel boundary crosses the bubble
         assert not (bubble_top < y < bubble_bottom)
         assert not (bubble_top < y + h < bubble_bottom)
+
+
+def test_manual_split_cuts_art_but_never_a_bubble(tmp_path: Path) -> None:
+    from seikou_translator.step2_panels import best_art_cut
+
+    width = 400
+    art = _make_textured_block(1200, width, (120, 110, 150), seed=50)
+    # White speech bubbles near the top and right across the middle of the panel.
+    cv2.ellipse(art, (200, 150), (150, 90), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(art, (200, 600), (160, 110), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(art, (200, 600), (160, 110), 0, 0, 360, (0, 0, 0), 3)
+
+    cut = best_art_cut(art)
+    assert cut is not None and 300 <= cut <= 900
+    assert not (600 - 110 - 5 <= cut <= 600 + 110 + 5)  # not through the middle bubble
+
+    # End to end: the lower part becomes panel_001b, later panels keep their numbers.
+    white = np.full((40, width, 3), 255, dtype=np.uint8)
+    other = _make_textured_block(300, width, (90, 140, 120), seed=51)
+    src = tmp_path / "raw"
+    src.mkdir()
+    Image.fromarray(np.concatenate([art, white, other], axis=0)).save(src / "001.png")
+    out = tmp_path / "step2"
+    assert main([str(src), "-o", str(out), "--split", "panel_001"]) == 0
+    names = [p["filename"] for p in json.loads((out / "panels.json").read_text(encoding="utf-8"))["panels"]]
+    assert names == ["panel_001.png", "panel_001b.png", "panel_002.png"]
+    # The split is remembered for the next run, and --unsplit forgets it.
+    assert main([str(src), "-o", str(out)]) == 0
+    assert (out / "panel_001b.png").exists()
+    assert main([str(src), "-o", str(out), "--unsplit", "panel_001"]) == 0
+    assert not (out / "panel_001b.png").exists()
+
+
+def test_art_cuts_into_several_parts_and_respects_text_rows() -> None:
+    from seikou_translator.step2_panels import art_cuts
+
+    width = 400
+    art = _make_textured_block(3000, width, (110, 120, 140), seed=60)
+    # Text lines (as OCR would report them) right where even cuts would fall: 1000 and 2000.
+    text = [(960, 1040), (1980, 2030)]
+    cuts = art_cuts(art, 3, text_rows_fn=lambda _img: text)
+
+    assert len(cuts) == 2
+    for cut in cuts:
+        for top, bottom in text:
+            assert not (top - 70 <= cut < bottom + 70)  # text plus its bubble margin is never cut
+    pieces = np.diff([0] + cuts + [3000])
+    assert pieces.min() >= 600  # roughly even parts
+
+
+def test_too_long_panel_without_gutter_is_cut_automatically(tmp_path: Path) -> None:
+    width = 400
+    white = np.full((40, width, 3), 255, dtype=np.uint8)
+    normal = [_make_textured_block(500, width, (150, 150, 150), seed=70 + k) for k in range(4)]
+    long_art = _make_textured_block(2400, width, (110, 120, 140), seed=80)  # no gutter inside
+    parts = [normal[0], white, normal[1], white, long_art, white, normal[2], white, normal[3]]
+    src = tmp_path / "raw"
+    src.mkdir()
+    Image.fromarray(np.concatenate(parts, axis=0)).save(src / "001.png")
+    out = tmp_path / "step2"
+
+    assert main([str(src), "-o", str(out)]) == 0
+    panels = json.loads((out / "panels.json").read_text(encoding="utf-8"))["panels"]
+    names = [p["filename"] for p in panels]
+    assert names[:3] == ["panel_001.png", "panel_002.png", "panel_003.png"]
+    assert "panel_003b.png" in names and names[-2:] == ["panel_004.png", "panel_005.png"]
+    assert all(p["bbox"][3] <= 2.2 * 500 for p in panels)
+
+    # --unsplit keeps it whole, and that choice is remembered.
+    assert main([str(src), "-o", str(out), "--unsplit", "panel_003"]) == 0
+    assert main([str(src), "-o", str(out)]) == 0
+    names = [p["filename"] for p in json.loads((out / "panels.json").read_text(encoding="utf-8"))["panels"]]
+    assert names == [f"panel_{i:03d}.png" for i in range(1, 6)]

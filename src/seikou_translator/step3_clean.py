@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -40,7 +41,18 @@ def load_selection(path: Path, all_panels: list[str]) -> list[str] | None:
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
     keep = set(data.get("keep", []))
-    return [p for p in all_panels if p in keep]
+    drop = set(data.get("drop", []))
+
+    def kept(name: str) -> bool:
+        if name in keep or name in drop:
+            return name in keep
+        # A panel that did not exist when the selection was saved (e.g. "panel_034b" from a
+        # Step 2 split) follows the panel it was split from; brand-new panels are kept.
+        stem, ext = Path(name).stem, Path(name).suffix
+        parent = stem[:-1] + ext if stem[-1:].isalpha() else None
+        return parent not in drop if parent else True
+
+    return [p for p in all_panels if kept(p)]
 
 
 def save_selection(path: Path, all_panels: list[str], keep: list[str]) -> None:
@@ -586,15 +598,33 @@ def detect_bubbles(
     return bubbles
 
 
+def lettering_zone(lines: list[TextLine], shape: tuple[int, int], pad_ratio: float = 0.35, min_pad: int = 7) -> np.ndarray:
+    """Area covered by the text lines, grown a little so anti-aliased strokes are included."""
+    zone = np.zeros(shape, dtype=np.uint8)
+    heights = []
+    for line in lines:
+        cv2.fillPoly(zone, [np.asarray(line.polygon, dtype=np.int32)], 1)
+        x0, y0, x1, y1 = line.rect
+        heights.append(min(x1 - x0, y1 - y0))  # glyph size, also for vertical columns
+    if not heights:
+        return zone.astype(bool)
+    pad = max(min_pad, int(float(np.median(heights)) * pad_ratio))
+    return cv2.dilate(zone, np.ones((2 * pad + 1, 2 * pad + 1), np.uint8)).astype(bool)
+
+
 def clean_panel(image_rgb: np.ndarray, bubbles: list[Bubble]) -> np.ndarray:
-    """Erase the regions marked ``erase``: repaint bubble/box interiors, inpaint text on art."""
+    """Erase the regions marked ``erase``: repaint the lettering in bubbles/boxes, inpaint text on art.
+
+    Only the area around the text lines is repainted with the bubble color, so drawings
+    inside a bubble (a chibi face, a glow the bubble merges with) are left untouched.
+    """
     out = image_rgb.copy()
     inpaint_mask = np.zeros(out.shape[:2], dtype=np.uint8)
     for bubble in bubbles:
         if not bubble.erase:
             continue
         if bubble.mask is not None and bubble.fill_color is not None:
-            out[bubble.mask] = bubble.fill_color
+            out[bubble.mask & lettering_zone(bubble.lines, out.shape[:2])] = bubble.fill_color
         elif bubble.polygon:
             cv2.fillPoly(inpaint_mask, [np.asarray(bubble.polygon, dtype=np.int32)], 255)
     if inpaint_mask.any():
@@ -755,8 +785,12 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
         root.title(f"Step 3 - confirm text to erase - panel {state['page'] + 1}/{len(pages)}")
         for child in list_frame.winfo_children():
             child.destroy()
+        # Keep the variables alive: a Tk variable that Python garbage-collects loses its
+        # value, and every box would then show unticked.
+        state["check_vars"] = []
         for bubble in page.bubbles:
-            var = tk.BooleanVar(value=bool(bubble.erase))
+            var = tk.BooleanVar(master=root, value=bool(bubble.erase))
+            state["check_vars"].append(var)
             text = bubble.text if len(bubble.text) <= 22 else bubble.text[:21] + "..."
             tk.Checkbutton(
                 list_frame,
@@ -830,7 +864,9 @@ def detect_panels(
             image = np.asarray(img.convert("RGB"), dtype=np.uint8)
         bubbles = detect_bubbles(image, ocr_fn(image))
         stem = Path(name).stem
-        num = stem.split("_")[-1] if stem.split("_")[-1].isdigit() else f"{p_idx:03d}"
+        suffix = stem.split("_")[-1]
+        # "034" -> p034_bNN; a split part "034b" -> p034b_bNN (never clashes with other panels).
+        num = suffix if re.fullmatch(r"\d+[a-z]?", suffix) else f"{p_idx:03d}"
         for i, bubble in enumerate(bubbles, start=1):
             bubble.id = f"p{num}_b{i:02d}"
             default = bubble.mask is not None or erase_free_text

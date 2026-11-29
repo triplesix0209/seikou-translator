@@ -65,6 +65,8 @@ Nếu bạn đã có sẵn thư mục ảnh raw (ví dụ `result/chap01/step1/`
 - `--padding 0`: Giữ thêm khoảng đệm (px) trên/dưới mỗi panel.
 - `--save-stitched`: Lưu thêm ảnh đã ghép dọc hoàn chỉnh (`stitched.png`).
 - `--format png|jpg|webp`: Định dạng ảnh đầu ra.
+- Panel dài hơn 2,2 lần chiều cao panel trung bình của chương sẽ được tự cắt: ưu tiên cắt ở dải đen/trắng (kể cả khi có hình vẽ đè lên), nếu không có thì cắt ngang qua hình. Đường cắt không bao giờ đi qua bóng thoại/chữ. Các phần thêm tên `panel_005b`, `panel_005c`… Muốn giữ nguyên một panel dài thì dùng `--unsplit panel_005`.
+- `--split panel_034` (hoặc `--split panel_034:900,2000` để chỉ định hàng cắt): Cắt một panel quá dài thành nhiều phần, cắt ngang qua hình nếu cần. Số phần tự tính theo chiều cao panel trung bình của chương; hàng cắt không bao giờ đi qua bóng thoại/chữ (dùng OCR để biết chữ nằm đâu) và ưu tiên chỗ hình ít chi tiết. Các phần thêm tên `panel_034b`, `panel_034c`… nên các panel sau giữ nguyên số (kết quả Bước 3–5 của chúng vẫn dùng được). Lựa chọn được nhớ trong `step2/splits.json`; `--unsplit panel_034` để giữ nguyên panel đó (bỏ cắt).
 
 Kết quả đầu ra của Bước 2 gồm các file `panel_001.png`, `panel_002.png`, ... và file `panels.json` lưu tọa độ `[x, y, w, h]` của từng panel để dùng cho các bước sau (xóa chữ, OCR, dịch).
 

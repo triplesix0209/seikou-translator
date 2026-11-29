@@ -189,3 +189,34 @@ def test_detect_bubbles_finds_dark_bubbles_but_not_text_on_art() -> None:
     assert [b.text for b in dark] == ["小心点和我一样", "似乎是"]
     assert all(b.fill_color == (0, 0, 0) for b in dark)
     assert [b.kind for b in bubbles if b.text == "旁白文字"] == ["text"]
+
+
+def test_split_panel_part_follows_its_parent_in_saved_selection(tmp_path: Path) -> None:
+    path = tmp_path / "selection.json"
+    save_selection(path, ["panel_001.png", "panel_002.png", "panel_003.png"], ["panel_001.png", "panel_003.png"])
+    panels = ["panel_001.png", "panel_001b.png", "panel_002.png", "panel_002b.png", "panel_003.png", "panel_004.png"]
+    # 001b follows kept 001, 002b follows dropped 002, brand-new 004 is kept.
+    assert load_selection(path, panels) == ["panel_001.png", "panel_001b.png", "panel_003.png", "panel_004.png"]
+
+
+def test_clean_erases_lettering_but_keeps_drawings_inside_the_bubble() -> None:
+    """A chibi face drawn inside a bubble must survive; only the text is repainted."""
+    from seikou_translator.step3_clean import clean_panel
+
+    rng = np.random.default_rng(5)
+    img = rng.integers(20, 120, size=(500, 500, 3), dtype=np.uint8)
+    cv2.ellipse(img, (250, 220), (200, 160), 0, 0, 360, (0, 0, 0), 4)
+    cv2.ellipse(img, (250, 220), (196, 156), 0, 0, 360, (255, 255, 255), -1)
+    _draw_glyphs(img, 140, 120, 360, 150)
+    line = _line("难道是你搞的", 140, 120, 360, 150)
+    # "Chibi face" well below the text, inside the bubble.
+    cv2.circle(img, (250, 300), 40, (40, 30, 30), -1)
+    cv2.circle(img, (235, 295), 6, (120, 80, 200), -1)
+
+    bubbles = detect_bubbles(img, [line])
+    assert [b.kind for b in bubbles] == ["bubble"]
+    bubbles[0].erase = True
+    out = clean_panel(img, bubbles)
+
+    assert np.all(out[125:146, 145:356] == 255)  # lettering repainted with the bubble color
+    assert np.array_equal(out[255:345, 205:295], img[255:345, 205:295])  # the face is untouched

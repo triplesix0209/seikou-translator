@@ -7,7 +7,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -296,6 +296,171 @@ def split_long_panels(
     return result
 
 
+def _bubble_rows_on_art(
+    crop: np.ndarray, min_area: int = 2500, min_fill: float = 0.4, pad: int = 12, max_gap: int = 80
+) -> np.ndarray:
+    """Rows covered by speech bubbles drawn on artwork (flat bright blobs), padded a little."""
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    g = gray.astype(np.float32)
+    mean = cv2.blur(g, (5, 5))
+    local_var = cv2.blur(g * g, (5, 5)) - mean * mean
+    mask = ((gray >= 225) & (local_var < 120)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))  # bridge the lettering
+    count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    blocked = np.zeros(crop.shape[0], dtype=bool)
+    for i in range(1, count):
+        _, top, w, h, area = stats[i]
+        if area >= min_area and area >= min_fill * w * h and w >= 60 and h >= 40:
+            blocked[max(0, top - pad) : top + h + pad] = True
+    # Lettering or bright art touching the border can break one bubble into several blobs;
+    # never cut through the small gaps between them.
+    runs = _find_true_runs(blocked)
+    for (_, end), (start, _) in zip(runs, runs[1:]):
+        if start - end < max_gap:
+            blocked[end:start] = True
+    return blocked
+
+
+TextRowsFn = Callable[[np.ndarray], list[tuple[int, int]]]  # image -> [(top, bottom)] of text lines
+
+
+def make_ocr_text_rows_fn() -> TextRowsFn | None:
+    """Text line rows found by OCR (RapidOCR, as in Step 3), or None if it is not installed."""
+    try:
+        import logging
+
+        from rapidocr import RapidOCR
+    except Exception:
+        return None
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+    engine = RapidOCR()
+
+    def _rows(image_rgb: np.ndarray) -> list[tuple[int, int]]:
+        result = engine(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR))
+        if result.boxes is None:
+            return []
+        return [(int(min(p[1] for p in box)), int(max(p[1] for p in box))) for box in result.boxes]
+
+    return _rows
+
+
+def _cut_costs(
+    crop: np.ndarray, text_rows_fn: TextRowsFn | None = None, text_pad: int = 70
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per row: how much detail a cut there would slice through, and whether it is off limits.
+
+    Off limits: bubble-shaped white blobs and - when OCR is available - every text line
+    plus ``text_pad`` px above/below (the bubble border around the lettering).
+    """
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    energy = np.zeros(crop.shape[0], dtype=np.float32)
+    energy[1:] = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+    energy = np.convolve(energy, np.ones(9) / 9, mode="same")  # a cut also spoils nearby rows
+    blocked = _bubble_rows_on_art(crop)
+    if text_rows_fn is not None:
+        try:
+            for top, bottom in text_rows_fn(crop):
+                blocked[max(0, top - text_pad) : max(0, bottom + text_pad)] = True
+        except Exception:
+            pass  # OCR trouble: fall back to the bubble shapes alone
+    return energy, blocked
+
+
+def _best_row(energy: np.ndarray, blocked: np.ndarray, lo: int, hi: int, target: float, reach: float) -> int | None:
+    """Calmest bubble-free row in [lo, hi), mildly preferring rows close to ``target``."""
+    best: tuple[float, int] | None = None
+    for y in range(max(0, lo), min(len(energy), hi)):
+        if blocked[y]:
+            continue
+        cost = float(energy[y]) * (1.0 + 0.6 * abs(y - target) / max(1.0, reach))
+        if best is None or cost < best[0]:
+            best = (cost, y)
+    return None if best is None else best[1]
+
+
+def best_art_cut(crop: np.ndarray, min_part: int = 200, text_rows_fn: TextRowsFn | None = None) -> int | None:
+    """Row to cut a panel in two across its artwork: never through a speech bubble, calm art preferred.
+
+    Rows in the middle half are scored by how much detail they cut (vertical gradient),
+    with a mild pull toward the middle; bubble rows are excluded. None if nothing is safe.
+    """
+    h = crop.shape[0]
+    lo, hi = max(min_part, int(h * 0.25)), min(h - min_part, int(h * 0.75))
+    if hi <= lo:
+        return None
+    energy, blocked = _cut_costs(crop, text_rows_fn)
+    return _best_row(energy, blocked, lo, hi, h / 2.0, h / 2.0)
+
+
+def art_cuts(
+    crop: np.ndarray, parts: int, min_part: int = 200, text_rows_fn: TextRowsFn | None = None
+) -> list[int]:
+    """Rows that cut a panel into about ``parts`` pieces of similar height, avoiding bubbles.
+
+    Each cut is searched around its evenly spaced position (+/- 30% of a piece); a cut
+    with no bubble-free row nearby is skipped, so pieces may be fewer or uneven.
+    """
+    h = crop.shape[0]
+    if parts < 2:
+        return []
+    if parts == 2:
+        cut = best_art_cut(crop, min_part, text_rows_fn)
+        return [cut] if cut is not None else []
+    energy, blocked = _cut_costs(crop, text_rows_fn)
+    piece = h / parts
+    cuts: list[int] = []
+    for k in range(1, parts):
+        target = k * piece
+        lo = max(int(target - 0.3 * piece), (cuts[-1] if cuts else 0) + min_part)
+        hi = min(int(target + 0.3 * piece), h - min_part)
+        if hi <= lo:
+            continue
+        y = _best_row(energy, blocked, lo, hi, target, 0.3 * piece)
+        if y is not None:
+            cuts.append(y)
+    return cuts
+
+
+SPLITS_FILE = "splits.json"
+
+
+SplitSpec = list[int] | None | bool  # explicit cut rows, None = automatic, False = never split
+
+
+def load_splits(path: Path) -> dict[str, SplitSpec]:
+    """Manual splits: {panel filename: [cut rows] or None for automatic}."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    out: dict[str, SplitSpec] = {}
+    for k, v in data.items():
+        if v is None or v is False:
+            out[str(k)] = v
+        else:
+            out[str(k)] = sorted(int(r) for r in (v if isinstance(v, list) else [v]))
+    return out
+
+
+def parse_split_args(values: list[str]) -> dict[str, SplitSpec]:
+    """'panel_034', 'panel_034:900' or 'panel_034:900,2000' (also '34') -> {filename: rows}."""
+    splits: dict[str, SplitSpec] = {}
+    for value in values:
+        name, _, rows = value.partition(":")
+        name = name.strip()
+        if name.isdigit():
+            name = f"panel_{int(name):03d}"
+        if "." not in name:
+            name += ".png"
+        cut_rows = [int(r) for r in rows.replace(";", ",").split(",") if r.strip()]
+        splits[name] = sorted(cut_rows) if cut_rows else None
+    return splits
+
+
+def _part_suffix(i: int) -> str:
+    """0 -> '', 1 -> 'b', 2 -> 'c', ... (the first part keeps the original name)."""
+    return "" if i == 0 else chr(ord("a") + i)
+
+
 def _sort_boxes_reading_order(boxes: list[BBox], reading_order: str) -> list[BBox]:
     """Group bounding boxes into rows by vertical overlap and sort within each row."""
     if not boxes:
@@ -383,8 +548,18 @@ def process_chapter(
     reading_order: str = "ltr",
     save_stitched: bool = False,
     image_format: str = "png",
+    splits: dict[str, SplitSpec] | None = None,
+    text_rows_fn: TextRowsFn | None = None,
+    long_factor: float = 2.2,
 ) -> dict[str, Any]:
-    """Run Step 2 on a chapter directory: stitch images, split into panels, and write panels.json."""
+    """Run Step 2 on a chapter directory: stitch images, split into panels, and write panels.json.
+
+    Panels still taller than ``long_factor`` x the typical panel height (no gutter to cut
+    at, even a loose one) are cut across the artwork automatically, never through text or
+    speech bubbles. ``splits`` overrides this per panel ({filename: [rows], None = auto,
+    False = keep whole}). The extra pieces are saved as ``panel_005b``, ``panel_005c``... so
+    later panels keep their numbers (and the Step 3/4/5 work already done on them).
+    """
     if mode not in {"gutter", "contour"}:
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -414,18 +589,39 @@ def process_chapter(
     if save_stitched:
         _save_rgb_array(stitched, output_dir / f"stitched.{ext}", ext)
 
+    wanted = {Path(k).stem: v for k, v in (splits or {}).items()}
+    typical_h = float(np.median([b[3] for b in bboxes])) if bboxes else 0.0
+    if mode == "gutter" and typical_h > 0 and len(bboxes) >= 3:
+        for idx, (_, _, _, h) in enumerate(bboxes, start=1):
+            stem = f"panel_{idx:03d}"
+            if stem not in wanted and h > long_factor * typical_h:
+                wanted[stem] = None  # too long and no gutter: cut across the artwork
+    if any(v is None for v in wanted.values()) and text_rows_fn is None:
+        text_rows_fn = make_ocr_text_rows_fn()  # only loaded when a panel is cut automatically
     panel_entries: list[dict[str, Any]] = []
     for idx, (x, y, w, h) in enumerate(bboxes, start=1):
-        filename = f"panel_{idx:03d}.{ext}"
-        crop = stitched[y : y + h, x : x + w]
-        _save_rgb_array(crop, output_dir / filename, ext)
-        panel_entries.append(
-            {
-                "index": idx,
-                "filename": filename,
-                "bbox": [x, y, w, h],
-            }
-        )
+        stem = f"panel_{idx:03d}"
+        parts = [(stem, (x, y, w, h))]
+        if stem in wanted and wanted[stem] is not False:
+            rows = wanted[stem]
+            if rows is None:
+                n_parts = max(2, int(round(h / typical_h))) if typical_h > 0 else 2
+                rows = art_cuts(stitched[y : y + h, x : x + w], n_parts, text_rows_fn=text_rows_fn)
+            rows = [r for r in sorted(set(rows)) if 0 < r < h]
+            if rows:
+                edges = [0] + rows + [h]
+                parts = [
+                    (stem + _part_suffix(i), (x, y + top, w, bottom - top))
+                    for i, (top, bottom) in enumerate(zip(edges, edges[1:]))
+                ]
+        for name, (px, py, pw, ph) in parts:
+            filename = f"{name}.{ext}"
+            _save_rgb_array(stitched[py : py + ph, px : px + pw], output_dir / filename, ext)
+            panel_entries.append({"index": idx, "filename": filename, "bbox": [px, py, pw, ph]})
+    current = {e["filename"] for e in panel_entries}
+    for old in output_dir.glob(f"panel_*.{ext}"):
+        if old.name not in current:
+            old.unlink()  # e.g. the "b" part of a split that was removed
 
     manifest: dict[str, Any] = {
         "source_files": [p.name for p in image_paths],
@@ -495,6 +691,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also save the full vertically stitched image.",
     )
     parser.add_argument(
+        "--split",
+        action="append",
+        default=[],
+        metavar="PANEL[:ROW]",
+        help="Cut a too-long panel across its artwork: panel_034 = automatic (pieces close to the "
+        "chapter's typical panel height), or panel_034:900,2000 = cut at these rows. Cuts never go "
+        "through speech bubbles. Remembered in splits.json; extra pieces are panel_034b, panel_034c...",
+    )
+    parser.add_argument(
+        "--unsplit",
+        action="append",
+        default=[],
+        metavar="PANEL",
+        help="Keep a panel whole (undo --split, or stop the automatic split of a too-long panel).",
+    )
+    parser.add_argument(
         "--format",
         dest="image_format",
         choices=["png", "jpg", "webp"],
@@ -508,6 +720,14 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for Step 2."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    splits_path = args.output / SPLITS_FILE
+    splits = load_splits(splits_path)
+    splits.update(parse_split_args(args.split))
+    for name in parse_split_args(args.unsplit):
+        splits[name] = False  # keep whole, also against the automatic split of long panels
+    if splits or splits_path.exists():
+        args.output.mkdir(parents=True, exist_ok=True)
+        splits_path.write_text(json.dumps(splits, indent=2, ensure_ascii=False), encoding="utf-8")
     manifest = process_chapter(
         input_dir=args.input_dir,
         output_dir=args.output,
@@ -519,7 +739,15 @@ def main(argv: list[str] | None = None) -> int:
         reading_order=args.reading_order,
         save_stitched=args.save_stitched,
         image_format=args.image_format,
+        splits=splits,
     )
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for entry in manifest["panels"]:
+        groups.setdefault(Path(entry["filename"]).stem.rstrip("bcdefghijklmnop"), []).append(entry)
+    for stem, pieces in groups.items():
+        if len(pieces) > 1:
+            sizes = ", ".join(f"{e['filename']} ({e['bbox'][3]}px)" for e in pieces)
+            print(f"  Split {stem} into {len(pieces)}: {sizes}")
     print(
         f"Stitched {len(manifest['source_files'])} images "
         f"({manifest['stitched_size'][0]}x{manifest['stitched_size'][1]}) -> "
