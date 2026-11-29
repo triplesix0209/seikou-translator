@@ -5,25 +5,25 @@ title Seikou Translator - Full pipeline
 
 set "PY=.venv\Scripts\python.exe"
 if not exist "%PY%" (
-    echo [LOI] Chua co moi truong .venv. Hay chay:
+    echo [ERROR] .venv not found. Please run:
     echo     python -m venv .venv
     echo     .venv\Scripts\pip.exe install -r requirements.txt
     goto :end
 )
 
 echo ============================================
-echo   SEIKOU TRANSLATOR - CHAY FULL PIPELINE
+echo   SEIKOU TRANSLATOR - FULL PIPELINE
 echo ============================================
 echo.
 
 :ask_name
 set "CHAP="
-set /p "CHAP=Nhap ten thu muc luu chap (vd: chap01): "
+set /p "CHAP=Chapter folder name (e.g. chap01): "
 if not defined CHAP (
-    echo [!] Ten thu muc khong duoc de trong.
+    echo [!] Folder name cannot be empty.
     goto :ask_name
 )
-rem Bo dau ngoac kep neu nguoi dung lo nhap
+rem Strip quotes in case the user typed them
 set "CHAP=%CHAP:"=%"
 if not defined CHAP goto :ask_name
 
@@ -32,25 +32,25 @@ set "OUT_DIR=output\%CHAP%"
 
 if exist "%RAW_DIR%\*" (
     echo.
-    echo [!] Thu muc "%RAW_DIR%" da ton tai, du lieu cu co the bi ghi de.
-    choice /c YN /m "Tiep tuc"
+    echo [!] Folder "%RAW_DIR%" already exists, old files may be overwritten.
+    choice /c YN /m "Continue"
     if errorlevel 2 goto :ask_name
 )
 
 echo.
-echo Anh chup se luu vao : %RAW_DIR%
-echo Panel se luu vao    : %OUT_DIR%
+echo Screenshots will be saved to : %RAW_DIR%
+echo Panels will be saved to      : %OUT_DIR%
 echo.
-echo Mo san chuong truyen tren trinh duyet/app, cuon len DAU chuong.
-echo Sau khi bam phim bat ky, man hinh se toi lai: KEO CHUOT de chon khung truyen.
-echo (Esc de huy. Khi dang chup: NHAN GIU Esc hoac dua chuot ve goc tren-trai man hinh de dung.)
+echo Open the chapter in your browser/app and scroll to the TOP of the chapter.
+echo After pressing any key the screen dims: DRAG to select the comic area.
+echo (Esc to cancel. While capturing: HOLD Esc or move the mouse to the top-left corner to stop.)
 echo.
 set "MARKER_ARG="
 if exist "assets\end_marker.png" (
     set "MARKER_ARG=--end-marker assets\end_marker.png"
-    echo Se tu dung khi thay thanh cuoi chap ^(assets\end_marker.png^).
+    echo Will stop automatically at the end-of-chapter bar ^(assets\end_marker.png^).
 ) else (
-    echo [Goi y] Luu anh thanh cuoi chap vao assets\end_marker.png de tu dung dung cho.
+    echo [Tip] Save a screenshot of the end-of-chapter bar as assets\end_marker.png to stop at the right place.
 )
 echo.
 pause
@@ -58,13 +58,13 @@ pause
 "%PY%" step1.py -o "%RAW_DIR%" --select-mode drag --run-step2 --panels-output "%OUT_DIR%" %MARKER_ARG% %*
 if errorlevel 1 (
     echo.
-    echo [LOI] Pipeline that bai hoac da bi huy.
+    echo [ERROR] Pipeline failed or was cancelled.
     goto :end
 )
 
 echo.
 echo ============================================
-echo   HOAN TAT! Panel nam trong: %OUT_DIR%
+echo   DONE! Panels are in: %OUT_DIR%
 echo ============================================
 
 :end

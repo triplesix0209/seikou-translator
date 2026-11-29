@@ -39,14 +39,14 @@ def select_region_interactive() -> Region:
     enable_windows_dpi_awareness()
     import pyautogui
 
-    print("Chon vung doc truyen (di chuyen chuot toi goc va nhan Enter):")
-    input("1. Dua chuot toi GOC TREN-BEN TRAI cua khung truyen roi nhan Enter...")
+    print("Select the reading area (move the mouse to each corner and press Enter):")
+    input("1. Move the mouse to the TOP-LEFT corner of the comic area, then press Enter...")
     x1, y1 = pyautogui.position()
-    print(f"   -> Goc tren-trai: ({x1}, {y1})")
+    print(f"   -> Top-left: ({x1}, {y1})")
 
-    input("2. Dua chuot toi GOC DUOI-BEN PHAI cua khung truyen roi nhan Enter...")
+    input("2. Move the mouse to the BOTTOM-RIGHT corner of the comic area, then press Enter...")
     x2, y2 = pyautogui.position()
-    print(f"   -> Goc duoi-phai: ({x2}, {y2})")
+    print(f"   -> Bottom-right: ({x2}, {y2})")
 
     left = min(int(x1), int(x2))
     top = min(int(y1), int(y2))
@@ -56,7 +56,7 @@ def select_region_interactive() -> Region:
         raise ValueError(f"Invalid capture region selected: {(left, top, width, height)}")
 
     region: Region = (left, top, width, height)
-    print(f"Da chon vung: --region {left} {top} {width} {height}")
+    print(f"Selected region: --region {left} {top} {width} {height}")
     return region
 
 
@@ -83,7 +83,7 @@ def select_region_drag() -> Region:
     import tkinter as tk
 
     vleft, vtop, vwidth, vheight = _virtual_screen_bounds()
-    print("Keo chuot de chon vung doc truyen (nhan Esc de huy)...")
+    print("Drag to select the comic area (Esc to cancel)...")
 
     root = tk.Tk()
     root.overrideredirect(True)
@@ -137,10 +137,10 @@ def select_region_drag() -> Region:
 
     region = state["result"]
     if region is None:
-        raise KeyboardInterrupt("Da huy chon vung.")
+        raise KeyboardInterrupt("Region selection cancelled.")
 
     left, top, width, height = region
-    print(f"Da chon vung: --region {left} {top} {width} {height}")
+    print(f"Selected region: --region {left} {top} {width} {height}")
     # Give the overlay time to disappear before the first screenshot.
     time.sleep(0.3)
     return region
@@ -660,7 +660,7 @@ def capture_scrolling_region(
         streaming = True
         _, static_crop = crop_static_vertical_margins(warmup)
         if static_crop != (0, 0):
-            log(f"  Cat thanh co dinh: tren={static_crop[0]}px, duoi={static_crop[1]}px")
+            log(f"  Cropping fixed bars: top={static_crop[0]}px, bottom={static_crop[1]}px")
         measured = [emit(crop(f)) for f in warmup]
         warmup.clear()
         return measured
@@ -715,9 +715,9 @@ def capture_scrolling_region(
             if last_frame is not None and frames_are_similar(last_frame, frame, threshold=stop_threshold):
                 unchanged_count += 1
                 if unchanged_count >= patience:
-                    log("  Trang khong cuon them nua -> coi nhu het chap.")
+                    log("  Page stopped scrolling -> assuming end of chapter.")
                     break
-                log(f"  Trang chua doi, thu cuon lai ({unchanged_count}/{patience})...")
+                log(f"  Page unchanged, retrying scroll ({unchanged_count}/{patience})...")
                 if retry_wait > 0:
                     sleep_fn(retry_wait)
             else:
@@ -732,7 +732,7 @@ def capture_scrolling_region(
                     if not streaming:
                         start_streaming()
                     emit(crop(frame), cut_at=marker_y - static_crop[0])
-                    log(f"  Thay thanh cuoi chap (y={marker_y}) -> dung. Da luu {len(saved_files)} anh.")
+                    log(f"  End-of-chapter marker found (y={marker_y}) -> stopping. Saved {len(saved_files)} slices.")
                     break
 
                 if not streaming:
@@ -747,12 +747,12 @@ def capture_scrolling_region(
                     adapt(ov, cropped.shape[0])
 
                 log(
-                    f"  Khung {captured:3d} | da luu {len(saved_files):3d} anh"
-                    + (f" | cuon {current_amount // WHEEL_NOTCH} nac" if adaptive else "")
+                    f"  Frame {captured:3d} | saved {len(saved_files):3d} slices"
+                    + (f" | scroll {current_amount // WHEEL_NOTCH} notches" if adaptive else "")
                 )
 
             if captured >= max_frames:
-                log(f"  Dat gioi han {max_frames} khung, dung lai.")
+                log(f"  Reached max frames ({max_frames}), stopping.")
                 break
             if stop_check():
                 stopped_by_user = True
@@ -770,7 +770,7 @@ def capture_scrolling_region(
         stopped_by_user = True
 
     if stopped_by_user:
-        log("  Nguoi dung da dung chup.")
+        log("  Capture stopped by user.")
 
     if not streaming and warmup:
         start_streaming()
@@ -796,7 +796,7 @@ def capture_scrolling_region(
         json.dumps(manifest, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    log(f"  Thoi gian chup: {time.monotonic() - t0:.1f}s")
+    log(f"  Capture time: {time.monotonic() - t0:.1f}s")
     return manifest
 
 
@@ -937,10 +937,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 region = select_region_drag()
             except KeyboardInterrupt:
-                print("Da huy chon vung.")
+                print("Region selection cancelled.")
                 return 1
             except Exception as exc:  # e.g. tkinter unavailable
-                print(f"Khong mo duoc cua so keo chon ({exc}); chuyen sang che do dua chuot.")
+                print(f"Could not open the drag-select overlay ({exc}); falling back to cursor mode.")
                 region = select_region_interactive()
         else:
             region = select_region_interactive()
@@ -949,14 +949,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.end_marker is not None:
             if args.end_marker.exists():
                 end_marker = load_end_marker(args.end_marker)
-                print(f"Dung khi thay thanh cuoi chap: {args.end_marker}")
+                print(f"Will stop at end-of-chapter marker: {args.end_marker}")
             else:
-                print(f"[!] Khong tim thay {args.end_marker}, bo qua nhan dien cuoi chap.")
+                print(f"[!] {args.end_marker} not found, end-of-chapter detection disabled.")
 
         if args.delay > 0:
             print(
-                f"Bat dau chup sau {args.delay:.1f}s... "
-                "(Nhan giu Esc, hoac dua chuot ve goc tren-trai (0,0) de dung som)"
+                f"Starting capture in {args.delay:.1f}s... "
+                "(Hold Esc, or move the mouse to the top-left corner (0,0) to stop early)"
             )
 
         manifest = capture_scrolling_region(
