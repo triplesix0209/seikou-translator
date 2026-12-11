@@ -15,6 +15,7 @@ from seikou_translator.step6_split import (
     load_chapter,
     load_cuts,
     main,
+    merge_cuts,
     normalize_cuts,
     panel_boundaries,
     panel_files,
@@ -42,6 +43,13 @@ def test_fit_cuts_for_limit_prefers_panel_edges() -> None:
     assert fit_cuts_for_limit([16214], 112006, boundaries, limit=60000) == [16214, 75000]
     assert fit_cuts_for_limit([], 112006, [], limit=60000) == [60000]
     assert fit_cuts_for_limit([16214], 50000, boundaries, limit=60000) == [16214]
+
+
+def test_panel_edges_are_always_cuts_and_extras_split_panels() -> None:
+    assert merge_cuts([200], 300, [100, 250]) == [100, 200, 250]
+    assert merge_cuts([245], 300, [100, 250]) == [100, 250]  # too close to the edge
+    assert merge_cuts([], 300, [100, 250]) == [100, 250]
+    assert merge_cuts([50], 300, []) == [50]
 
 
 def test_chapter_files_and_load_uses_layout_order(tmp_path: Path) -> None:
@@ -119,21 +127,22 @@ def test_main_uses_free_cuts_and_panel_boundaries(tmp_path: Path) -> None:
     step5, _img = _panel_chapter(tmp_path)
     out = tmp_path / "step6"
 
-    # Manual rows are kept exactly, even inside a panel (90 is inside panel 1).
-    assert main([str(step5), "-o", str(out), "--cuts", "90,240", "--format", "png"]) == 0
+    # Panel edges are always pages; a manual row inside a panel adds an extra page.
+    assert main([str(step5), "-o", str(out), "--cuts", "200", "--format", "png"]) == 0
     parts = sorted(out.glob("chapter_*.png"))
-    assert [Image.open(p).size for p in parts] == [(20, 90), (20, 150), (20, 60)]
+    assert [Image.open(p).size for p in parts] == [(20, 100), (20, 100), (20, 50), (20, 50)]
     cuts = json.loads((out / "cuts.json").read_text(encoding="utf-8"))
-    assert cuts["cuts"] == [90, 240]
+    assert cuts["cuts"] == [100, 200, 250]
+    assert cuts["extra_cuts"] == [200]
     assert cuts["panel_boundaries"] == [100, 250]
 
-    # --split-every keeps each part at or below the limit, using panel edges.
-    assert main([str(step5), "-o", str(out), "--split-every", "250", "--format", "png"]) == 0
+    # --split-every also splits a long panel when no panel edge fits the limit.
+    assert main([str(step5), "-o", str(out), "--split-every", "120", "--format", "png"]) == 0
     parts = sorted(out.glob("chapter_*.png"))
-    assert [Image.open(p).size for p in parts] == [(20, 250), (20, 50)]
+    assert [Image.open(p).size for p in parts] == [(20, 100), (20, 120), (20, 30), (20, 50)]
 
     # No chapter image (e.g. Step 5 --no-stitch): rebuild the strip from the panels.
     (step5 / "chapter.png").unlink()
     assert main([str(step5), "-o", str(out), "--split-every", "250", "--format", "png"]) == 0
     parts = sorted(out.glob("chapter_*.png"))
-    assert [Image.open(p).size for p in parts] == [(20, 250), (20, 50)]
+    assert [Image.open(p).size for p in parts] == [(20, 100), (20, 150), (20, 50)]

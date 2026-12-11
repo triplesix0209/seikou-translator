@@ -141,10 +141,10 @@ Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ 
 .venv\Scripts\python.exe step6.py result/chap01/step5 --review
 ```
 
-- Cửa sổ hiển thị **từng panel của Bước 5** như các bước trước: dùng `←`/`→` hoặc nút **Prev/Next** để đi qua lại. Nút **Clear all cuts** xóa hết điểm cắt, **Undo** (`Ctrl+Z`) hoàn tác, **Save** (`Enter`) lưu.
-- **Cắt xuyên panel:** rê chuột trên ảnh, một **đường vàng đứt nét** sẽ chạy ngang ảnh đúng hàng đang trỏ (số Y hiện ở ruler). **Click vào ảnh hoặc ruler** để đặt/bỏ điểm cắt tại đúng hàng đó — panel sẽ được chia thành nhiều trang nhỏ hơn nếu điểm cắt nằm giữa panel. Điểm cắt hiện thành **đường đỏ** kèm nhãn `CUT Y=... px`; cửa sổ tự cuộn tới đường cắt. Ruler hiển thị tọa độ Y tích lũy trong cả chap, vạch xanh = đầu/cuối panel, vạch đỏ = điểm cắt. `Esc` hủy.
-- Có thể chạy không cần cửa sổ: `--cuts 12000,26000` (cắt đúng các hàng này, có thể nằm giữa panel) hoặc `--split-every 20000` (tự chọn điểm cắt để mỗi phần ≤ 20000 px: ưu tiên biên panel, panel dài hơn sẽ bị cắt xuyên panel).
-- Không có điểm cắt nào = giữ nguyên chap thành một ảnh duy nhất. Kết quả trong `result/<chap>/step6/`: `chapter.jpg` hoặc `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (các điểm cắt + `panel_boundaries` để tham khảo, dùng lại cho lần chạy sau). Khi xuất JPG/WebP, phần nào vẫn cao quá giới hạn định dạng (60.000 px với JPG) sẽ được **tự thêm điểm cắt** (ưu tiên biên panel) để ảnh lưu được; các điểm cắt tự thêm cũng được ghi vào `cuts.json`.
+- Cửa sổ hiển thị **từng panel của Bước 5** như các bước trước: dùng `←`/`→` hoặc nút **Prev/Next** để đi qua lại. **Mỗi panel mặc định là một trang**: mọi mép panel đều tự động là điểm cắt (vạch xanh trên ruler), nên không cần đánh dấu thủ công từng panel.
+- **Cắt xuyên panel:** nếu một panel quá dài, rê chuột để **đường vàng đứt nét** chạy ngang ảnh đúng hàng đang trỏ (số Y hiện ở ruler), rồi **click trái** vào ảnh/ruler để thêm một **cut lẻ** (click lại không xóa); **click phải** gần cut lẻ để xóa. Cut lẻ hiện thành **đường đỏ** kèm nhãn `CUT Y=... px` và tự cuộn tới. Nút **Clear extra cuts** xóa các cut lẻ, **Undo** (`Ctrl+Z`) hoàn tác, **Save** (`Enter`) lưu. Số page break hiện trên tiêu đề cửa sổ.
+- Có thể chạy không cần cửa sổ: `--cuts 12000,26000` (thêm các cut lẻ tại đúng hàng này; mép panel vẫn tự cắt) hoặc `--split-every 20000` (panel nào dài hơn 20000 px sẽ được cắt thêm thành các trang ≤ 20000 px).
+- Không có cut lẻ = mỗi panel thành một ảnh riêng. Kết quả trong `result/<chap>/step6/`: `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (`cuts` = toàn bộ điểm cắt gồm mép panel + cut lẻ, `extra_cuts` = các cut lẻ, `panel_boundaries` = mép panel). Khi xuất JPG/WebP, trang nào vẫn cao quá giới hạn định dạng (60.000 px với JPG) sẽ được **tự thêm điểm cắt** để ảnh lưu được; các điểm cắt tự thêm cũng được ghi vào `cuts.json`.
 
 ## Chạy test
 
