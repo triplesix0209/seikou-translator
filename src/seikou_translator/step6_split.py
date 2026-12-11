@@ -17,6 +17,8 @@ from seikou_translator.ui import bind_recenter, place_centered
 
 CUTS_FILE = "cuts.json"
 MIN_PART_HEIGHT = 20  # px - a part must be at least this tall
+JPEG_MAX_HEIGHT = 60000  # safe below the 65,500 px JPEG dimension limit
+WEBP_MAX_HEIGHT = 16000  # WebP images top out at 16,383 px per side
 
 
 # --------------------------------------------------------------------------- #
@@ -141,7 +143,8 @@ def normalize_cuts(
     """Sorted, de-duplicated cut rows that leave a usable part above and below.
 
     When ``boundaries`` is given (Step 5 panel edges), each cut is snapped to the
-    nearest panel boundary so parts never cut through a panel.
+    nearest panel boundary so parts never cut through a panel. Without boundaries,
+    cuts may fall anywhere (splitting a panel into several smaller pages).
     """
     bounds = list(boundaries or [])
     rows: set[int] = set()
@@ -154,34 +157,64 @@ def normalize_cuts(
             value = min(bounds, key=lambda b: abs(b - value))
         if min_part <= value <= height - min_part:
             rows.add(value)
-    return sorted(rows)
+    kept: list[int] = []
+    for row in sorted(rows):
+        if not kept or row - kept[-1] >= min_part:
+            kept.append(row)
+    return kept
 
 
 def choose_boundaries_for_max(boundaries: list[int], height: int, max_part: int) -> list[int]:
-    """Panel boundaries that keep every part no taller than ``max_part``.
+    """Cut rows that keep every part no taller than ``max_part``.
 
-    A single panel taller than the limit cannot be cut (that would cut through the
-    artwork), so it becomes a part of its own and may exceed the limit.
+    A panel edge is preferred when one is available within the limit; otherwise the cut
+    goes through the panel exactly ``max_part`` px after the part start, so a single long
+    panel is split into several smaller pages.
     """
     if max_part <= 0:
         return []
     bounds = sorted(set(boundaries))
     chosen: list[int] = []
     start = 0
-    while start < height:
-        if height - start <= max_part:
-            break
-        candidates = [b for b in bounds if start < b <= start + max_part]
-        if candidates:
-            cut = max(candidates)
-        else:
-            later = [b for b in bounds if b > start]
-            cut = min(later) if later else height
+    while height - start > max_part:
+        candidates = [b for b in bounds if start + MIN_PART_HEIGHT <= b <= start + max_part]
+        cut = max(candidates) if candidates else start + max_part
         if cut >= height or cut <= start:
             break
         chosen.append(cut)
         start = cut
     return chosen
+
+
+def fit_cuts_for_limit(
+    cuts: list[int],
+    height: int,
+    boundaries: list[int] | None = None,
+    limit: int = JPEG_MAX_HEIGHT,
+    min_part: int = MIN_PART_HEIGHT,
+) -> list[int]:
+    """Add extra cuts so every part fits the image format's height limit.
+
+    A panel edge as close as possible to the limit is preferred; otherwise the cut is
+    placed exactly ``limit`` pixels after the start of the oversized part.
+    """
+    if limit <= 0:
+        return list(cuts)
+    base = sorted({int(cut) for cut in cuts})
+    bounds = sorted(set(boundaries or []))
+    extra: list[int] = []
+    rows = [0, *base, height]
+    for y0, y1 in zip(rows, rows[1:]):
+        start = y0
+        while y1 - start > limit:
+            target = start + limit
+            candidates = [b for b in bounds if start + min_part <= b <= target]
+            cut = max(candidates) if candidates else target
+            if cut <= start or cut >= y1:
+                break
+            extra.append(cut)
+            start = cut
+    return sorted(set(base + extra))
 
 
 def load_cuts(path: Path, height: int, boundaries: list[int] | None = None) -> list[int]:
@@ -440,12 +473,16 @@ def review_cuts_gui(
 
     def update_ruler_marker(event: Any) -> None:
         ruler.delete("cursor")
+        canvas.delete("cursor")
         y_image = canvas.canvasy(event.y) / state["scale"]
         if 0 <= y_image <= height:
             sy = y_image * state["scale"]
             ruler.create_line(0, sy, ruler_width - 1, sy, fill="#ffd400", width=1, tags="cursor")
             ruler.create_text(4, sy - 1, text=f"{int(round(y_image)):,}", anchor="sw",
                               fill="#ffd400", font=("Segoe UI", 7, "bold"), tags="cursor")
+            ox = state.get("ox", 0)
+            canvas.create_line(ox, sy, ox + display_w, sy, fill="#ffd400", width=2,
+                               dash=(10, 6), tags="cursor")
 
     def on_press(event: Any) -> None:
         if boundary_mode:
@@ -535,7 +572,7 @@ def review_cuts_gui(
     canvas.bind("<ButtonRelease-1>", on_release)
     canvas.bind("<ButtonPress-3>", on_right_click)
     canvas.bind("<Motion>", update_ruler_marker)
-    canvas.bind("<Leave>", lambda _e: ruler.delete("cursor"))
+    canvas.bind("<Leave>", lambda _e: (ruler.delete("cursor"), canvas.delete("cursor")))
     canvas.bind("<Configure>", lambda _e: ruler.yview_moveto(canvas.yview()[0]), add="+")
     ruler.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
     root.bind("<Control-z>", undo)
@@ -588,10 +625,12 @@ def review_panels_gui(
     height: int | None = None,
     max_display_width: int = 760,
 ) -> list[int] | None:
-    """Page through Step 5 panels (Left/Right like the other steps) and mark cuts after panels.
+    """Page through the Step 5 panels (Left/Right like the other steps) and mark cuts.
 
-    A cut is placed on the panel edge after the current panel, so the long chapter is
-    still split at whole panels. Returns the chosen rows, or None if cancelled.
+    The yellow guide follows the mouse; clicking the image or the ruler adds/removes a
+    cut at that exact row, so one panel can be split into several smaller pages. Panel
+    edges are still offered as quick cut points via the checkboxes. Returns the chosen
+    rows, or None if cancelled.
     """
     import tkinter as tk
     from PIL import ImageTk
@@ -607,7 +646,7 @@ def review_panels_gui(
     boundaries = sorted(
         set(boundaries or [e for e in ends[:-1] if MIN_PART_HEIGHT <= e <= height - MIN_PART_HEIGHT])
     )
-    chosen = normalize_cuts(list(cuts or []), height, boundaries=boundaries)
+    chosen = normalize_cuts(list(cuts or []), height)
     count = len(panels)
 
     target_width = 0
@@ -619,12 +658,13 @@ def review_panels_gui(
     root.configure(bg="#222")
     root.geometry("1280x900")
     state: dict[str, Any] = {"page": 0, "photo": None, "ok": False, "scale": 1.0,
-                             "display_h": 1, "updating_cut": False, "history": []}
+                             "display_h": 1, "history": []}
 
     tk.Label(
         root,
-        text="Left/Right or Prev/Next = panel   |   Space = cut after this panel   |   "
-        "Click the ruler = cut at the nearest panel edge   |   Enter = save   |   Esc = cancel",
+        text="Left/Right or Prev/Next = panel   |   "
+        "Click the image or ruler = add/remove a cut at that exact row   |   "
+        "Ctrl+Z = undo   |   Enter = save   |   Esc = cancel",
         bg="#222", fg="#ddd", font=("Segoe UI", 10),
     ).pack(side="top", fill="x", pady=4)
 
@@ -657,31 +697,8 @@ def review_panels_gui(
     meta = tk.Label(right, bg="#222", fg="#9ad", font=("Segoe UI", 9), anchor="w", justify="left")
     meta.pack(side="top", fill="x", padx=10, pady=(0, 6))
 
-    cut_var = tk.BooleanVar(master=root, value=False)
-    cut_check = tk.Checkbutton(
-        right, text="Cut after this panel (Space)", variable=cut_var,
-        bg="#222", fg="#ffd400", selectcolor="#333", activebackground="#333",
-        activeforeground="#fff", anchor="w", font=("Segoe UI", 10),
-    )
-    cut_check.pack(side="top", fill="x", padx=10)
-    cut_before_var = tk.BooleanVar(master=root, value=False)
-    cut_before_check = tk.Checkbutton(
-        right, text="Cut before this panel", variable=cut_before_var,
-        bg="#222", fg="#ffd400", selectcolor="#333", activebackground="#333",
-        activeforeground="#fff", anchor="w", font=("Segoe UI", 10),
-    )
-    cut_before_check.pack(side="top", fill="x", padx=10)
-
     info = tk.Label(right, bg="#222", fg="#fff", anchor="nw", justify="left", font=("Segoe UI", 9), wraplength=380)
     info.pack(side="top", fill="x", padx=10, pady=(8, 4))
-
-    tk.Label(right, text="Max part height (snapped to panels):", bg="#222", fg="#ddd",
-             font=("Segoe UI", 9), anchor="w").pack(fill="x", padx=10, pady=(8, 0))
-    every_var = tk.StringVar(value="20000")
-    every_row = tk.Frame(right, bg="#222")
-    every_row.pack(fill="x", padx=10, pady=2)
-    tk.Entry(every_row, textvariable=every_var, width=8).pack(side="left")
-    tk.Label(every_row, text="px", bg="#222", fg="#ddd", font=("Segoe UI", 9)).pack(side="left", padx=(4, 8))
 
     footer = tk.Frame(right, bg="#222")
     footer.pack(side="bottom", fill="x", padx=10, pady=10)
@@ -697,33 +714,8 @@ def review_panels_gui(
         if len(state["history"]) > 100:
             state["history"].pop(0)
 
-    def cut_row_for_page() -> int | None:
-        return page_end() if state["page"] < count - 1 else None
-
-    def before_row_for_page() -> int | None:
-        return page_start() if state["page"] > 0 else None
-
-    def sync_cut_checks() -> None:
-        after = cut_row_for_page()
-        before = before_row_for_page()
-        state["updating_cut"] = True
-        cut_var.set(bool(after is not None and after in chosen))
-        cut_before_var.set(bool(before is not None and before in chosen))
-        state["updating_cut"] = False
-        if after is None:
-            cut_check.configure(state="disabled", text="Cut after this panel (last panel)")
-        elif after not in boundaries:
-            cut_check.configure(state="disabled", text="Cut after this panel (too close to edge)")
-        else:
-            cut_check.configure(state="normal", text=f"Cut after panel {state['page'] + 1}  (Y={after:,} px)")
-        if before is None:
-            cut_before_check.configure(state="disabled", text="Cut before this panel (first panel)")
-        elif before not in boundaries:
-            cut_before_check.configure(state="disabled", text="Cut before this panel (too close to edge)")
-        else:
-            cut_before_check.configure(
-                state="normal", text=f"Cut before panel {state['page'] + 1}  (Y={before:,} px)"
-            )
+    def cuts_on_page() -> list[int]:
+        return [cut for cut in chosen if page_start() <= cut <= page_end()]
 
     def panel_range(y0: int, y1: int) -> tuple[int, int]:
         first = bisect.bisect_right(ends, y0)
@@ -731,7 +723,6 @@ def review_panels_gui(
         return first + 1, max(first + 1, last + 1)
 
     def refresh_info() -> None:
-        sync_cut_checks()
         bounds = split_bounds(height, chosen)
         lines = [
             f"Chapter Y: {page_start():,} -> {page_end():,} px  ({page_end() - page_start():,} px)",
@@ -754,7 +745,13 @@ def review_panels_gui(
             y0, y1 = entry
             first, last = panel_range(y0, y1)
             lines.append(f"{number}. {y0:,} -> {y1:,} ({y1 - y0:,} px)  P{first}-{last}")
-        lines += ["", "Each part contains whole Step 5 panels."]
+        lines += ["", "Cuts can be placed inside a panel (click the image or ruler)."]
+        tall = [i for i, (y0, y1) in enumerate(bounds, start=1) if y1 - y0 > JPEG_MAX_HEIGHT]
+        if tall:
+            lines.append(
+                f"[!] Part(s) {', '.join(str(i) for i in tall)} exceed {JPEG_MAX_HEIGHT:,} px; "
+                "extra cuts will be added on save for JPG."
+            )
         info.configure(text="\n".join(lines))
 
     def ruler_step() -> int:
@@ -800,8 +797,6 @@ def review_panels_gui(
         ox = state.get("ox", 0)
         width = state["display_w"]
         height = state["display_h"]
-        before = before_row_for_page()
-        after = cut_row_for_page()
 
         def label(x: float, y: float, text: str, anchor: str) -> None:
             # Black outline so the label stays readable on any artwork.
@@ -811,13 +806,13 @@ def review_panels_gui(
             canvas.create_text(x, y, text=text, fill="#ff3b3b",
                                font=("Segoe UI", 11, "bold"), anchor=anchor, tags="cutmark")
 
-        if before is not None and before in chosen:
-            canvas.create_line(ox, 3, ox + width, 3, fill="#ff3b3b", width=5, tags="cutmark")
-            label(ox + width / 2, 21, f"CUT BEFORE THIS PANEL  -  Y={before:,} px", "n")
-        if after is not None and after in chosen:
-            canvas.create_line(ox, height - 4, ox + width, height - 4, fill="#ff3b3b", width=5,
-                               tags="cutmark")
-            label(ox + width / 2, height - 21, f"CUT AFTER THIS PANEL  -  Y={after:,} px", "s")
+        for cut in cuts_on_page():
+            y = (cut - page_start()) * state["scale"]
+            y = min(max(y, 3.0), max(3.0, height - 4.0))
+            canvas.create_line(ox, y, ox + width, y, fill="#ff3b3b", width=3, tags="cutmark")
+            above = y > 21
+            label(ox + width / 2, y - 5 if above else y + 5,
+                  f"CUT Y={cut:,} px", "s" if above else "n")
 
     def scroll_to_cut(row: int | None) -> None:
         """Scroll to the edge carrying the cut line so the cut is visible right away."""
@@ -833,17 +828,29 @@ def review_panels_gui(
             visible = max(canvas.winfo_height(), 300) / max(1, state["display_h"])
             canvas.yview_moveto(max(0.0, min(1.0, (row - page_start()) / span - visible / 2)))
 
-    def update_ruler_marker(event: Any) -> None:
+    def show_guide(sy: float) -> None:
+        """Draw the yellow row guide in the ruler and across the image."""
         ruler.delete("cursor")
-        if not state["display_h"]:
+        canvas.delete("cursor")
+        if not state.get("display_h") or not (0 <= sy <= state["display_h"]):
             return
-        y_local = canvas.canvasy(event.y) / state["scale"]
-        if 0 <= y_local <= page_end() - page_start():
-            sy = y_local * state["scale"]
-            global_y = int(round(page_start() + y_local))
-            ruler.create_line(0, sy, ruler_width - 1, sy, fill="#ffd400", width=1, tags="cursor")
-            ruler.create_text(4, sy - 1, text=f"{global_y:,}", anchor="sw",
-                              fill="#ffd400", font=("Segoe UI", 7, "bold"), tags="cursor")
+        y_local = sy / max(state["scale"], 0.01)
+        global_y = int(round(page_start() + y_local))
+        ruler.create_line(0, sy, ruler_width - 1, sy, fill="#ffd400", width=1, tags="cursor")
+        ruler.create_text(4, sy - 1, text=f"{global_y:,}", anchor="sw",
+                          fill="#ffd400", font=("Segoe UI", 7, "bold"), tags="cursor")
+        # The same guide across the image, so the cut row is easy to see.
+        near_cut = any(
+            abs(cut - global_y) <= max(1.0, 4.0 / max(state["scale"], 0.01))
+            for cut in chosen
+        )
+        if not near_cut:
+            ox = state.get("ox", 0)
+            canvas.create_line(ox, sy, ox + state["display_w"], sy, fill="#ffd400", width=2,
+                               dash=(10, 6), tags="cursor")
+
+    def update_ruler_marker(event: Any) -> None:
+        show_guide(canvas.canvasy(event.y))
 
     def render(keep_scroll: bool = False) -> None:
         path = panels[state["page"]]
@@ -873,58 +880,53 @@ def review_panels_gui(
         draw_ruler()
         refresh_info()
         if not keep_scroll:
-            after = cut_row_for_page()
-            before = before_row_for_page()
-            if after is not None and after in chosen:
-                scroll_to_cut(after)
-            elif before is not None and before in chosen:
-                scroll_to_cut(before)
+            page_cuts = cuts_on_page()
+            if page_cuts:
+                scroll_to_cut(page_cuts[0])
         title.configure(text=f"Panel {state['page'] + 1}/{count}: {path.name}")
         meta.configure(text=f"Step 5 size: {w} x {heights[state['page']]} px (stitched height)")
-        root.title(f"Step 6 - split at panel boundaries - panel {state['page'] + 1}/{count}")
+        root.title(f"Step 6 - split into pages - panel {state['page'] + 1}/{count}")
 
-    def toggle_row(row: int | None) -> None:
-        if row is None or row not in boundaries:
+    def toggle_free_cut(row: int | None) -> None:
+        """Add/remove a cut at an exact row, splitting a panel if needed."""
+        if row is None or not state.get("display_h"):
             return
-        push_history()
-        added = row not in chosen
-        if added:
+        row = int(row)
+        if not (MIN_PART_HEIGHT <= row <= height - MIN_PART_HEIGHT):
+            return
+        tolerance = max(2.0, 10.0 / max(state["scale"], 0.01))
+        nearby = min(chosen, key=lambda cut: abs(cut - row), default=None)
+        if nearby is not None and abs(nearby - row) <= tolerance:
+            push_history()
+            chosen.remove(nearby)
+            added = False
+        else:
+            if any(abs(cut - row) < MIN_PART_HEIGHT for cut in chosen):
+                return  # a part shorter than the minimum is not allowed
+            push_history()
             chosen.append(row)
             chosen.sort()
-        else:
-            chosen.remove(row)
-        sync_cut_checks()
+            added = True
         draw_cut_mark()
         draw_ruler()
         refresh_info()
         if added:
             scroll_to_cut(row)
 
-    def on_cut_toggle(_e: Any = None) -> None:
-        if state.get("updating_cut"):
-            return
-        toggle_row(cut_row_for_page())
+    def row_at(event: Any, widget: Any) -> int | None:
+        if not state.get("display_h"):
+            return None
+        local_y = widget.canvasy(event.y) / max(state["scale"], 0.01)
+        if 0 <= local_y <= page_end() - page_start():
+            return page_start() + int(round(local_y))
+        return None
 
-    def on_cut_before_toggle(_e: Any = None) -> None:
-        if state.get("updating_cut"):
-            return
-        toggle_row(before_row_for_page())
+    def on_cut_click(event: Any, widget: Any) -> None:
+        """Click the image or ruler to add/remove a cut at exactly that row."""
+        toggle_free_cut(row_at(event, widget))
 
-    def on_ruler_click(event: Any) -> None:
-        """Click the ruler near a panel edge to toggle the cut at that edge."""
-        if not boundaries:
-            return
-        local_y = ruler.canvasy(event.y) / state["scale"]
-        global_y = page_start() + local_y
-        candidates = [b for b in (page_start(), page_end()) if b in boundaries]
-        if not candidates:
-            return
-        boundary = min(candidates, key=lambda b: abs(b - global_y))
-        toggle_row(boundary)
-
-    cut_check.configure(command=on_cut_toggle)
-    cut_before_check.configure(command=on_cut_before_toggle)
-    ruler.bind("<ButtonPress-1>", on_ruler_click)
+    canvas.bind("<ButtonPress-1>", lambda event: on_cut_click(event, canvas))
+    ruler.bind("<ButtonPress-1>", lambda event: on_cut_click(event, ruler))
 
     def go(delta: int) -> None:
         new = state["page"] + delta
@@ -938,50 +940,32 @@ def review_panels_gui(
             chosen.clear()
             render(keep_scroll=True)
 
-    def all_boundaries(_e: Any = None) -> None:
-        if chosen != boundaries:
-            push_history()
-            chosen[:] = boundaries[:]
-            render(keep_scroll=True)
-
     def undo(_e: Any = None) -> None:
         if state["history"]:
             chosen[:] = state["history"].pop()
             render(keep_scroll=True)
 
-    def auto_split(_e: Any = None) -> None:
-        try:
-            step = int(float(every_var.get()))
-        except (TypeError, ValueError):
-            return
-        if step < MIN_PART_HEIGHT * 2:
-            return
-        push_history()
-        chosen[:] = choose_boundaries_for_max(boundaries, height, step)
-        render(keep_scroll=True)
-
     def finish(_e: Any = None) -> None:
-        chosen[:] = normalize_cuts(chosen, height, boundaries=boundaries)
+        chosen[:] = normalize_cuts(chosen, height)
         state["ok"] = True
         root.destroy()
 
-    def shortcut(action: Callable[[], None], skip_checkbox: bool = False) -> Callable[[Any], None]:
+    def shortcut(action: Callable[[], None]) -> Callable[[Any], None]:
         def _handler(_e: Any) -> None:
             focus = root.focus_get()
             if isinstance(focus, (tk.Entry, tk.Spinbox)):
                 return
-            if skip_checkbox and isinstance(focus, (tk.Checkbutton, tk.Button)):
-                return  # Space on the checkbox should not toggle twice
             action()
 
         return _handler
 
     canvas.bind("<Motion>", update_ruler_marker)
-    canvas.bind("<Leave>", lambda _e: ruler.delete("cursor"))
+    canvas.bind("<Leave>", lambda _e: (ruler.delete("cursor"), canvas.delete("cursor")))
+    ruler.bind("<Motion>", lambda event: show_guide(ruler.canvasy(event.y)))
+    ruler.bind("<Leave>", lambda _e: (ruler.delete("cursor"), canvas.delete("cursor")))
     canvas.bind("<Configure>", lambda _e: ruler.yview_moveto(canvas.yview()[0]), add="+")
     root.bind("<Left>", shortcut(lambda: go(-1)))
     root.bind("<Right>", shortcut(lambda: go(1)))
-    root.bind("<space>", shortcut(on_cut_toggle, skip_checkbox=True))
     root.bind("<Control-z>", shortcut(undo))
     root.bind("<Return>", finish)
     root.bind("<Escape>", lambda _e: root.destroy())
@@ -991,22 +975,9 @@ def review_panels_gui(
     tk.Button(nav, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
     tk.Button(nav, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
     tk.Button(nav, text="Save (Enter)", command=finish).pack(side="right", padx=2)
-    row0 = tk.Frame(footer, bg="#222")
-    row0.pack(fill="x", pady=2)
-    auto_button = tk.Button(row0, text="Auto split", command=auto_split, font=("Segoe UI", 9))
-    auto_button.pack(side="left", fill="x", expand=True, padx=2)
-
-    def update_auto_label(*_args: Any) -> None:
-        auto_button.configure(text=f"Auto split, parts <= {every_var.get()} px")
-
-    every_var.trace_add("write", update_auto_label)
-    update_auto_label()
     row1 = tk.Frame(footer, bg="#222")
     row1.pack(fill="x", pady=2)
     tk.Button(row1, text="Clear all cuts", command=clear_all, font=("Segoe UI", 8)).pack(
-        side="left", fill="x", expand=True, padx=1
-    )
-    tk.Button(row1, text="Cut every panel edge", command=all_boundaries, font=("Segoe UI", 8)).pack(
         side="left", fill="x", expand=True, padx=1
     )
     tk.Button(row1, text="Undo", command=undo, font=("Segoe UI", 8)).pack(
@@ -1016,7 +987,7 @@ def review_panels_gui(
     render(keep_scroll=False)
     root.after(50, root.focus_force)
     root.mainloop()
-    return normalize_cuts(chosen, height, boundaries=boundaries) if state["ok"] else None
+    return normalize_cuts(chosen, height) if state["ok"] else None
 
 
 # --------------------------------------------------------------------------- #
@@ -1038,21 +1009,21 @@ def parse_cuts(text: str | None) -> list[int]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Step 6: split the long chapter at Step 5 panel boundaries."
+        description="Step 6: split the long chapter (or a panel) into smaller pages."
     )
     parser.add_argument(
         "step5_dir", type=Path,
         help="Step 5 output directory (panel_*.png + layout.json; chapter.jpg / chapter_*.jpg).",
     )
     parser.add_argument("-o", "--output", type=Path, default=None, help="Output directory (default: sibling 'step6').")
-    parser.add_argument("--review", action="store_true", help="Open the window to pick panel boundaries as cuts.")
+    parser.add_argument("--review", action="store_true", help="Open the window to pick cut rows (a panel can be split).")
     parser.add_argument(
         "--cuts", default=None,
-        help="Comma-separated cut rows (snapped to the nearest panel boundary), e.g. 12000,26000.",
+        help="Comma-separated cut rows, e.g. 12000,26000. Rows may fall inside a panel.",
     )
     parser.add_argument(
         "--split-every", type=int, default=None,
-        help="Maximum part height in pixels; cuts are placed on panel boundaries.",
+        help="Maximum part height in pixels; uses panel edges when possible, otherwise free rows.",
     )
     parser.add_argument("--format", dest="image_format", choices=["png", "jpg", "webp"], default="jpg")
     return parser
@@ -1079,7 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
     cuts_path = output_dir / CUTS_FILE
 
     if args.cuts is not None:
-        chosen = normalize_cuts(parse_cuts(args.cuts), height, boundaries=boundaries)
+        chosen = normalize_cuts(parse_cuts(args.cuts), height)
     elif args.split_every:
         chosen = (
             choose_boundaries_for_max(boundaries, height, args.split_every)
@@ -1087,24 +1058,32 @@ def main(argv: list[str] | None = None) -> int:
             normalize_cuts(list(range(args.split_every, height, args.split_every)), height)
         )
     else:
-        chosen = load_cuts(cuts_path, height, boundaries=boundaries)
+        chosen = load_cuts(cuts_path, height)
 
     if args.review:
         if panels and heights:
-            print("Page through the Step 5 panels and mark cuts after them (Enter = save)...")
+            print("Click the image or ruler to add/remove cuts at exact rows (Enter = save)...")
             picked = review_panels_gui(panels, heights, chosen, boundaries, height)
         else:
-            print("Choose the cut points on Step 5 panel boundaries in the window (Enter = save)...")
+            print("Choose the cut points in the window (Enter = save)...")
             picked = review_cuts_gui(image, chosen, boundaries=boundaries)
         if picked is None:
             print("Review cancelled - nothing was written.")
             return 1
-        chosen = picked
+        chosen = normalize_cuts(picked, height)
+
+    limits = {"jpg": JPEG_MAX_HEIGHT, "webp": WEBP_MAX_HEIGHT}
+    limit = limits.get(args.image_format.lower())
+    if limit:
+        fitted = fit_cuts_for_limit(chosen, height, boundaries, limit=limit)
+        if fitted != chosen:
+            print(f"[!] Added {len(fitted) - len(chosen)} automatic cut(s) so every part is <= {limit:,} px.")
+            chosen = fitted
 
     names = write_parts(image, output_dir, chosen, args.image_format)
     save_cuts(cuts_path, height, chosen, boundaries)
     parts = ", ".join(names)
-    mode = f"{len(boundaries)} panel boundaries" if boundaries else "free cut rows"
+    mode = f"{len(boundaries)} panel edges available" if boundaries else "free cut rows"
     print(f"Step 6 complete: {height:,} px, {mode} -> {len(names)} part(s) in {output_dir} ({parts})")
     return 0
 

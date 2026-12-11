@@ -6,7 +6,7 @@ Pipeline dịch manhua/webtoon từng bước. Hiện tại đã triển khai:
 - **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch. Có thể **tô thêm** các vùng cần xóa bằng chuột.
 - **Bước 4:** Dịch sơ sang tiếng Việt (Gemini API hoặc Google Translate free), rồi mở cửa sổ để kiểm tra/sửa bản dịch.
 - **Bước 5:** Ghép bản dịch vào ảnh đã xóa chữ (tự canh cỡ chữ theo bóng thoại), cửa sổ chỉnh cỡ/vị trí, **chèn thêm chữ tự do**, xuất cả chap thành một ảnh dài.
-- **Bước 6:** Chọn các **điểm cắt ngang** ảnh chap quá dài và xuất thành nhiều phần (`chapter_01.jpg`, `chapter_02.jpg`, ...).
+- **Bước 6:** Chọn các **điểm cắt ngang** ảnh chap (có thể cắt xuyên panel) và xuất thành nhiều phần (`chapter_01.jpg`, `chapter_02.jpg`, ...).
 
 ## Cài đặt môi trường
 
@@ -135,17 +135,16 @@ Kết quả trong `result/<chap>/step4/`:
 
 Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ dịch), `chapter.jpg` (cả chap ghép dọc; chap rất dài sẽ chia thành `chapter_01.jpg`, `chapter_02.jpg`, ...), `layout.json` (cỡ chữ, vị trí, góc xoay, màu chữ, các dòng, cờ `overflow` cho từng vùng), `free_texts.json` (các khối chữ tự do).
 
-## Chạy Bước 6 riêng (Cắt ảnh chap quá dài)
+## Chạy Bước 6 riêng (Cắt ảnh chap hoặc panel thành nhiều trang)
 
 ```powershell
 .venv\Scripts\python.exe step6.py result/chap01/step5 --review
 ```
 
-- Cửa sổ hiển thị **từng panel của Bước 5** như các bước trước: dùng `←`/`→` hoặc nút **Prev/Next** để đi qua lại. Mỗi panel có checkbox **Cut after this panel** / **Cut before this panel** để đặt điểm cắt đúng ở ranh giới panel — không bao giờ cắt ngang hình. `Space` bật/tắt nhanh cắt sau panel hiện tại. Khi một điểm cắt được bật, một **đường ngang đỏ** kèm nhãn `CUT ... Y=... px` được vẽ ngay tại mép panel và cửa sổ **tự cuộn tới đường cắt** để luôn thấy vị trí cắt.
-- **Bấm trực tiếp lên ruler** gần mép panel nào (trên/dưới) sẽ bật/tắt điểm cắt ở đúng mép panel đó. Ruler hiển thị tọa độ Y tích lũy trong cả chap (px), vạch xanh = đầu/cuối panel, vạch đỏ = điểm cắt; rê chuột trên ảnh để xem tọa độ chính xác. `Ctrl+Z` hoàn tác, `Enter` lưu, `Esc` hủy.
-- Nút **Auto split, parts <= N px** tự chọn các ranh giới panel sao cho mỗi phần không vượt quá N px (mặc định 20000 px); nếu một panel đơn lẻ dài hơn N thì panel đó thành một phần riêng. Nút **Cut every panel edge** cắt ở mọi ranh giới panel.
-- Có thể chạy không cần cửa sổ: `--cuts 12000,26000` (tự làm tròn về đường biên panel gần nhất) hoặc `--split-every 20000` (giới hạn chiều cao mỗi phần, cắt tại biên panel).
-- Không có điểm cắt nào = giữ nguyên chap thành một ảnh duy nhất. Kết quả trong `result/<chap>/step6/`: `chapter.jpg` hoặc `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (các điểm cắt + `panel_boundaries`, dùng lại cho lần chạy sau).
+- Cửa sổ hiển thị **từng panel của Bước 5** như các bước trước: dùng `←`/`→` hoặc nút **Prev/Next** để đi qua lại. Nút **Clear all cuts** xóa hết điểm cắt, **Undo** (`Ctrl+Z`) hoàn tác, **Save** (`Enter`) lưu.
+- **Cắt xuyên panel:** rê chuột trên ảnh, một **đường vàng đứt nét** sẽ chạy ngang ảnh đúng hàng đang trỏ (số Y hiện ở ruler). **Click vào ảnh hoặc ruler** để đặt/bỏ điểm cắt tại đúng hàng đó — panel sẽ được chia thành nhiều trang nhỏ hơn nếu điểm cắt nằm giữa panel. Điểm cắt hiện thành **đường đỏ** kèm nhãn `CUT Y=... px`; cửa sổ tự cuộn tới đường cắt. Ruler hiển thị tọa độ Y tích lũy trong cả chap, vạch xanh = đầu/cuối panel, vạch đỏ = điểm cắt. `Esc` hủy.
+- Có thể chạy không cần cửa sổ: `--cuts 12000,26000` (cắt đúng các hàng này, có thể nằm giữa panel) hoặc `--split-every 20000` (tự chọn điểm cắt để mỗi phần ≤ 20000 px: ưu tiên biên panel, panel dài hơn sẽ bị cắt xuyên panel).
+- Không có điểm cắt nào = giữ nguyên chap thành một ảnh duy nhất. Kết quả trong `result/<chap>/step6/`: `chapter.jpg` hoặc `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (các điểm cắt + `panel_boundaries` để tham khảo, dùng lại cho lần chạy sau). Khi xuất JPG/WebP, phần nào vẫn cao quá giới hạn định dạng (60.000 px với JPG) sẽ được **tự thêm điểm cắt** (ưu tiên biên panel) để ảnh lưu được; các điểm cắt tự thêm cũng được ghi vào `cuts.json`.
 
 ## Chạy test
 

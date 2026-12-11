@@ -11,6 +11,7 @@ from PIL import Image
 from seikou_translator.step6_split import (
     chapter_files,
     choose_boundaries_for_max,
+    fit_cuts_for_limit,
     load_chapter,
     load_cuts,
     main,
@@ -31,8 +32,16 @@ def _chapter(path: Path, height: int = 300, width: int = 20) -> np.ndarray:
 
 def test_normalize_cuts_filters_and_sorts() -> None:
     assert normalize_cuts([250, 100, 100, 5, 295, "150", None], 300) == [100, 150, 250]
+    assert normalize_cuts([100, 110, 150], 300) == [100, 150]  # never make a tiny part
     assert split_bounds(300, [100, 250]) == [(0, 100), (100, 250), (250, 300)]
     assert split_bounds(300, []) == [(0, 300)]
+
+
+def test_fit_cuts_for_limit_prefers_panel_edges() -> None:
+    boundaries = [20000, 40000, 75000, 90000]
+    assert fit_cuts_for_limit([16214], 112006, boundaries, limit=60000) == [16214, 75000]
+    assert fit_cuts_for_limit([], 112006, [], limit=60000) == [60000]
+    assert fit_cuts_for_limit([16214], 50000, boundaries, limit=60000) == [16214]
 
 
 def test_chapter_files_and_load_uses_layout_order(tmp_path: Path) -> None:
@@ -98,20 +107,24 @@ def test_panel_boundaries_and_snapping(tmp_path: Path) -> None:
     assert panel_boundaries(step5, 300) == [100, 250]
     # Free rows snap to the nearest panel edge.
     assert normalize_cuts([90, 240], 300, boundaries=[100, 250]) == [100, 250]
-    # Auto split groups whole panels and never cuts through one.
+    # Auto split prefers panel edges but can split a long panel.
     assert choose_boundaries_for_max([100, 250], 300, 250) == [250]
     assert choose_boundaries_for_max([100, 250], 300, 160) == [100, 250]
+    # With no usable panel edge inside the limit, the panel itself is split.
+    assert choose_boundaries_for_max([], 300, 100) == [100, 200]
+    assert choose_boundaries_for_max([], 250, 100) == [100, 200]
 
 
-def test_main_uses_panel_boundaries(tmp_path: Path) -> None:
+def test_main_uses_free_cuts_and_panel_boundaries(tmp_path: Path) -> None:
     step5, _img = _panel_chapter(tmp_path)
     out = tmp_path / "step6"
 
+    # Manual rows are kept exactly, even inside a panel (90 is inside panel 1).
     assert main([str(step5), "-o", str(out), "--cuts", "90,240", "--format", "png"]) == 0
     parts = sorted(out.glob("chapter_*.png"))
-    assert [Image.open(p).size for p in parts] == [(20, 100), (20, 150), (20, 50)]
+    assert [Image.open(p).size for p in parts] == [(20, 90), (20, 150), (20, 60)]
     cuts = json.loads((out / "cuts.json").read_text(encoding="utf-8"))
-    assert cuts["cuts"] == [100, 250]
+    assert cuts["cuts"] == [90, 240]
     assert cuts["panel_boundaries"] == [100, 250]
 
     # --split-every keeps each part at or below the limit, using panel edges.
