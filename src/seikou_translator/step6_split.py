@@ -802,14 +802,36 @@ def review_panels_gui(
         height = state["display_h"]
         before = before_row_for_page()
         after = cut_row_for_page()
+
+        def label(x: float, y: float, text: str, anchor: str) -> None:
+            # Black outline so the label stays readable on any artwork.
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                canvas.create_text(x + dx, y + dy, text=text, fill="#000",
+                                   font=("Segoe UI", 11, "bold"), anchor=anchor, tags="cutmark")
+            canvas.create_text(x, y, text=text, fill="#ff3b3b",
+                               font=("Segoe UI", 11, "bold"), anchor=anchor, tags="cutmark")
+
         if before is not None and before in chosen:
-            canvas.create_line(ox, 2, ox + width, 2, fill="#ff3b3b", width=4, tags="cutmark")
-            canvas.create_text(ox + width / 2, 18, text="CUT BEFORE THIS PANEL", fill="#ff3b3b",
-                               font=("Segoe UI", 11, "bold"), anchor="n", tags="cutmark")
+            canvas.create_line(ox, 3, ox + width, 3, fill="#ff3b3b", width=5, tags="cutmark")
+            label(ox + width / 2, 21, f"CUT BEFORE THIS PANEL  -  Y={before:,} px", "n")
         if after is not None and after in chosen:
-            canvas.create_line(ox, height - 3, ox + width, height - 3, fill="#ff3b3b", width=4, tags="cutmark")
-            canvas.create_text(ox + width / 2, height - 18, text="CUT AFTER THIS PANEL", fill="#ff3b3b",
-                               font=("Segoe UI", 11, "bold"), anchor="s", tags="cutmark")
+            canvas.create_line(ox, height - 4, ox + width, height - 4, fill="#ff3b3b", width=5,
+                               tags="cutmark")
+            label(ox + width / 2, height - 21, f"CUT AFTER THIS PANEL  -  Y={after:,} px", "s")
+
+    def scroll_to_cut(row: int | None) -> None:
+        """Scroll to the edge carrying the cut line so the cut is visible right away."""
+        if row is None or row not in chosen:
+            return
+        canvas.update_idletasks()
+        if row <= page_start():
+            canvas.yview_moveto(0.0)
+        elif row >= page_end():
+            canvas.yview_moveto(1.0)
+        else:
+            span = max(1, page_end() - page_start())
+            visible = max(canvas.winfo_height(), 300) / max(1, state["display_h"])
+            canvas.yview_moveto(max(0.0, min(1.0, (row - page_start()) / span - visible / 2)))
 
     def update_ruler_marker(event: Any) -> None:
         ruler.delete("cursor")
@@ -850,6 +872,13 @@ def review_panels_gui(
         draw_cut_mark()
         draw_ruler()
         refresh_info()
+        if not keep_scroll:
+            after = cut_row_for_page()
+            before = before_row_for_page()
+            if after is not None and after in chosen:
+                scroll_to_cut(after)
+            elif before is not None and before in chosen:
+                scroll_to_cut(before)
         title.configure(text=f"Panel {state['page'] + 1}/{count}: {path.name}")
         meta.configure(text=f"Step 5 size: {w} x {heights[state['page']]} px (stitched height)")
         root.title(f"Step 6 - split at panel boundaries - panel {state['page'] + 1}/{count}")
@@ -858,15 +887,18 @@ def review_panels_gui(
         if row is None or row not in boundaries:
             return
         push_history()
-        if row in chosen:
-            chosen.remove(row)
-        else:
+        added = row not in chosen
+        if added:
             chosen.append(row)
             chosen.sort()
+        else:
+            chosen.remove(row)
         sync_cut_checks()
         draw_cut_mark()
         draw_ruler()
         refresh_info()
+        if added:
+            scroll_to_cut(row)
 
     def on_cut_toggle(_e: Any = None) -> None:
         if state.get("updating_cut"):

@@ -141,7 +141,7 @@ Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ 
 .venv\Scripts\python.exe step6.py result/chap01/step5 --review
 ```
 
-- Cửa sổ hiển thị **từng panel của Bước 5** như các bước trước: dùng `←`/`→` hoặc nút **Prev/Next** để đi qua lại. Mỗi panel có checkbox **Cut after this panel** / **Cut before this panel** để đặt điểm cắt đúng ở ranh giới panel — không bao giờ cắt ngang hình. `Space` bật/tắt nhanh cắt sau panel hiện tại.
+- Cửa sổ hiển thị **từng panel của Bước 5** như các bước trước: dùng `←`/`→` hoặc nút **Prev/Next** để đi qua lại. Mỗi panel có checkbox **Cut after this panel** / **Cut before this panel** để đặt điểm cắt đúng ở ranh giới panel — không bao giờ cắt ngang hình. `Space` bật/tắt nhanh cắt sau panel hiện tại. Khi một điểm cắt được bật, một **đường ngang đỏ** kèm nhãn `CUT ... Y=... px` được vẽ ngay tại mép panel và cửa sổ **tự cuộn tới đường cắt** để luôn thấy vị trí cắt.
 - **Bấm trực tiếp lên ruler** gần mép panel nào (trên/dưới) sẽ bật/tắt điểm cắt ở đúng mép panel đó. Ruler hiển thị tọa độ Y tích lũy trong cả chap (px), vạch xanh = đầu/cuối panel, vạch đỏ = điểm cắt; rê chuột trên ảnh để xem tọa độ chính xác. `Ctrl+Z` hoàn tác, `Enter` lưu, `Esc` hủy.
 - Nút **Auto split, parts <= N px** tự chọn các ranh giới panel sao cho mỗi phần không vượt quá N px (mặc định 20000 px); nếu một panel đơn lẻ dài hơn N thì panel đó thành một phần riêng. Nút **Cut every panel edge** cắt ở mọi ranh giới panel.
 - Có thể chạy không cần cửa sổ: `--cuts 12000,26000` (tự làm tròn về đường biên panel gần nhất) hoặc `--split-every 20000` (giới hạn chiều cao mỗi phần, cắt tại biên panel).
