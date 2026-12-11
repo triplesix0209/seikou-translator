@@ -6,12 +6,16 @@ title Seikou Translator - Pipeline
 rem ---------------------------------------------------------------------- admin
 rem Press F5 at startup to relaunch this script as Administrator (needed when
 rem the reader app, e.g. Androws, itself runs as Administrator).
+rem SEIKOU_NO_ADMIN=1 forces a normal (non-elevated) run, so the Vietnamese IME
+rem keeps working in Steps 4-5.
+if defined SEIKOU_NO_ADMIN goto :elevation_done
 set "IS_ADMIN="
 for /f %%A in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)" 2^>nul') do set "IS_ADMIN=%%A"
 if /i "%IS_ADMIN%"=="True" goto :elevation_done
 
-rem When started by VS Code (F5 on run.bat, terminal, task), go straight to
-rem Administrator mode instead of asking for another key press.
+rem When started by VS Code (F5 on run.bat via Batch Runner), stay non-admin:
+rem an elevated process cannot use the Vietnamese IME. Use the Administrator
+rem launch configuration when the reader app itself needs Administrator.
 set "FROM_VSCODE="
 if /i "%TERM_PROGRAM%"=="vscode" set "FROM_VSCODE=1"
 if defined VSCODE_INJECTION set "FROM_VSCODE=1"
@@ -20,13 +24,14 @@ if defined VSCODE_GIT_ASKPASS_NODE set "FROM_VSCODE=1"
 if defined VSCODE_PID set "FROM_VSCODE=1"
 if defined FROM_VSCODE (
     echo.
-    echo   Running inside VS Code - relaunching as Administrator...
-    goto :do_elevate
+    echo   VS Code terminal - running without Administrator. Vietnamese IME works.
+    echo   For Androws, use the "Run Seikou Translator - Administrator" launch config.
+    goto :elevation_done
 )
 
 echo.
-echo   Press F5 to run as Administrator (required for apps like Androws)
-echo   Any other key continues normally.
+echo   F5 = Administrator (needed for Androws; may disable the Vietnamese IME)
+echo   Any other key = normal mode (Vietnamese IME works)
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $k = [Console]::ReadKey($true); if ($k.Key -eq 'F5') { exit 0 } } catch {}; exit 1"
 if errorlevel 1 goto :elevation_done
 

@@ -17,9 +17,13 @@ python -m venv .venv
 
 ## Chạy nhanh toàn bộ pipeline (khuyên dùng)
 
-Nhấp đúp `run.bat`. Khi màn hình đầu hiện ra, **bấm F5 để chạy với quyền Administrator** (cần cho app như Androws) hoặc bấm phím bất kỳ để chạy bình thường. Sau đó chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–6). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa (có thể tô thêm vùng cần xóa). Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại), `step5/` (panel đã ghép chữ + `chapter.jpg`), `step6/` (các phần ảnh đã cắt). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+Nhấp đúp `run.bat`. Khi màn hình đầu hiện ra, **bấm F5 để chạy với quyền Administrator** (cần cho app như Androws) hoặc bấm phím bất kỳ để chạy bình thường. **Nếu cần gõ tiếng Việt ở Bước 4–5, hãy chạy không Administrator** vì cửa sổ admin thường không dùng được bộ gõ tiếng Việt. Sau đó chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–6). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa (có thể tô thêm vùng cần xóa). Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại), `step5/` (panel đã ghép chữ + `chapter.jpg`), `step6/` (các phần ảnh đã cắt). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
 
-**Chạy trực tiếp trong VS Code:** mở thư mục project rồi bấm **F5** — nếu đang mở một file không phải `.bat`, cấu hình **Run Seikou Translator (Administrator)** trong `.vscode/launch.json` sẽ gọi UAC và chạy `run.bat` với quyền Administrator trong cửa sổ console riêng. Nếu đang mở chính `run.bat` (extension Batch Runner bắt F5), `run.bat` tự nhận biết đang chạy trong VS Code và relaunch qua UAC. Cần extension PowerShell của Microsoft cho cấu hình launch (máy này đã có).
+**Chạy trực tiếp trong VS Code:** bấm **F5** và chọn một trong hai cấu hình trong `.vscode/launch.json`:
+- **Run Seikou Translator (Normal - Vietnamese IME)** (mặc định): chạy `run.bat` **không admin**, gõ tiếng Việt bình thường.
+- **Run Seikou Translator (Administrator - Androws)**: gọi UAC và chạy admin (dùng khi app đọc truyện như Androws chạy quyền admin).
+
+Nếu đang mở chính `run.bat` (extension Batch Runner bắt F5), file sẽ tự chạy **không admin** — phù hợp để gõ tiếng Việt. Muốn chạy admin khi đang mở `run.bat`, dùng Command Palette → **Batch Runner: Run as Administrator**, hoặc chuyển sang file khác rồi chọn cấu hình Administrator. Cần extension PowerShell của Microsoft cho cấu hình launch (máy này đã có).
 
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
@@ -40,7 +44,7 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 - Ảnh được ghi ra đĩa ngay trong lúc chụp. Nhấn `Esc` (ở bất kỳ cửa sổ nào) để dừng chụp ngay; phần đã chụp vẫn được lưu.
 - `--select-mode drag|cursor` (mặc định `drag`): `drag` = rê chuột lên cửa sổ để tự nhận vùng (giống ShareX: click để chọn, lăn chuột để đổi giữa vùng trong/ngoài, ví dụ chỉ vùng nội dung hay cả cửa sổ), hoặc kéo chuột vẽ khung bằng tay (chuột phải để chọn lại, Esc để hủy); `cursor` = cách cũ, đưa chuột tới 2 góc rồi nhấn Enter.
 - `--scroll-method wheel|pagedown|down|drag` (mặc định `wheel`): Cách cuộn trang. `drag` = click rồi kéo lên như vuốt điện thoại (dùng cho app Android như Androws/腾讯动漫, vốn bỏ qua lăn chuột và phím). Với `wheel`, nếu trang không nhúc nhích thì tự chuyển sang `drag`.
-- **Androws chạy với quyền Administrator**: Windows chặn thao tác cuộn từ chương trình chạy quyền thường, nên phải chạy `run.bat` với quyền Administrator. Cách nhanh nhất: mở `run.bat` rồi **bấm F5** ở màn hình đầu (hoặc chuột phải > *Run as administrator*). Step 1 tự phát hiện trường hợp này và dừng kèm thông báo.
+- **Androws chạy với quyền Administrator**: Windows chặn thao tác cuộn từ chương trình chạy quyền thường, nên phải chạy `run.bat` với quyền Administrator khi chụp bằng Androws. Cách nhanh nhất: mở `run.bat` rồi **bấm F5** ở màn hình đầu (hoặc chuột phải > *Run as administrator*, hoặc cấu hình Administrator trong VS Code). Sau khi chụp xong (Bước 1), có thể chạy lại `run.bat` **không admin** từ Bước 2/3 để gõ tiếng Việt ở các cửa sổ review. Step 1 tự phát hiện trường hợp này và dừng kèm thông báo.
 - `--scroll-amount 1200`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
 - `--interval 0.15`: Thời gian chờ tối thiểu sau mỗi lần cuộn (sau đó tự chờ tới khi màn hình đứng yên).
 - `--delay 3.0`: Thời gian đếm ngược (giây) trước khi bắt đầu chụp.

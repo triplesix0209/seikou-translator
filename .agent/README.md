@@ -133,8 +133,8 @@ Typeset `panel_XXX.png`, `chapter.jpg` (or `chapter_NN.jpg` chunks of 60000 px),
 ## 4. User Preferences & Practical Notes
 
 - **Language:** The user communicates in **Vietnamese** — respond concisely in Vietnamese.
-- **run.bat elevation:** at startup it prompts "Press F5 to run as Administrator / any other key = normal"; F5 relaunches itself through `Start-Process -Verb RunAs` (needed for Androws, which runs elevated).
-- **VS Code F5:** `.vscode/launch.json` has the default config **Run Seikou Translator (Administrator)** (`type: PowerShell`). It runs `tools/run_as_admin.ps1`, which starts `run.bat` elevated via UAC in a separate console. When `run.bat` itself is the active editor, the Batch Runner extension's F5 starts the batch in the integrated terminal; `run.bat` detects VS Code (`TERM_PROGRAM` / `VSCODE_*`) and relaunches itself elevated. `powershell -File tools/run_as_admin.ps1 -DryRun` prints the command without launching.
+- **run.bat elevation:** at startup it prompts "F5 = Administrator / any other key = normal"; F5 relaunches itself through `Start-Process -Verb RunAs` (needed for Androws, which runs elevated). `SEIKOU_NO_ADMIN=1` forces normal mode (skips the prompt) because elevated apps may not receive the Vietnamese IME; when started from a VS Code terminal, run.bat defaults to normal.
+- **VS Code F5:** `.vscode/launch.json` has two configs: **Run Seikou Translator (Normal - Vietnamese IME)** (default, runs `tools/run_as_admin.ps1 -NoAdmin`) and **Run Seikou Translator (Administrator - Androws)** (UAC via the same script). The script starts `run.bat` in its own console window and sets `SEIKOU_NO_ADMIN=1` in normal mode. When `run.bat` itself is the active editor, the Batch Runner extension's F5 starts the batch in the integrated terminal; run.bat detects VS Code and stays non-admin. `powershell -File tools/run_as_admin.ps1 -NoAdmin -DryRun` prints the command without launching.
 - **Step 1 Defaults & Region:**
   - Default `--scroll-amount` is `1200` (recently doubled from `600` per user request).
   - User's tested capture region excluding the 41px Tencent Comic window header is `--region 1342 43 1012 1347`.

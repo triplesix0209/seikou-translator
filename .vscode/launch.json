@@ -2,7 +2,15 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Run Seikou Translator (Administrator)",
+      "name": "Run Seikou Translator (Normal - Vietnamese IME)",
+      "type": "PowerShell",
+      "request": "launch",
+      "script": "${workspaceFolder}/tools/run_as_admin.ps1",
+      "args": ["-NoAdmin"],
+      "createTemporaryIntegratedConsole": true
+    },
+    {
+      "name": "Run Seikou Translator (Administrator - Androws)",
       "type": "PowerShell",
       "request": "launch",
       "script": "${workspaceFolder}/tools/run_as_admin.ps1",
