@@ -766,7 +766,14 @@ def clean_panel(
         if not bubble.erase:
             continue
         if bubble.mask is not None and bubble.fill_color is not None:
-            out[bubble.mask & lettering_zone(bubble.lines, out.shape[:2])] = bubble.fill_color
+            if bubble.kind == "box":
+                # A narration box is a flat rectangle: repaint the whole interior so text
+                # the OCR missed (e.g. a second line) is erased too. Erode slightly to
+                # keep the box border.
+                zone = cv2.erode(bubble.mask.astype(np.uint8), np.ones((3, 3), np.uint8))
+                out[zone.astype(bool)] = bubble.fill_color
+            else:
+                out[bubble.mask & lettering_zone(bubble.lines, out.shape[:2])] = bubble.fill_color
         elif bubble.polygon:
             cv2.fillPoly(inpaint_mask, [np.asarray(bubble.polygon, dtype=np.int32)], 255)
     if manual:
@@ -847,8 +854,8 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
 
     tk.Label(
         root,
-        text="Click a region = erase/keep   |   B = brush (paint extra areas)   |   E = erase strokes   |   "
-        "V = select   |   Ctrl+Z = undo   |   Space = preview   |   Left/Right = panel   |   Enter = finish   |   Esc = cancel",
+        text="Click a region = erase/keep   |   B = brush (paint extra areas), or right-drag anywhere to paint   |   "
+        "E = erase strokes   |   V = select   |   Ctrl+Z = undo   |   Space = preview   |   Left/Right = panel   |   Enter = finish   |   Esc = cancel",
         bg="#222",
         fg="#ddd",
         font=("Segoe UI", 10),
@@ -1057,19 +1064,24 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
                 font=("Microsoft YaHei UI", 10),
             ).pack(side="top", fill="x", pady=1)
 
+    def start_stroke(event: Any) -> None:
+        """Begin a brush stroke at the mouse position (used by brush mode and right-drag)."""
+        x, y = to_image(event)
+        snapshot()
+        stroke = {"width": state["brush"], "points": [[int(round(x)), int(round(y))]]}
+        page().manual.append(stroke)
+        state["stroke"] = stroke
+        # Paint the first dot right away (the image is redrawn on release).
+        r = max(1.0, float(state["brush"]) * state["scale"] / 2)
+        sx, sy = x * state["scale"] + state.get("ox", 0), y * state["scale"]
+        canvas.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#ff4040", outline="#ff4040")
+
     def on_press(event: Any) -> None:
         if state["preview"]:
             return
         x, y = to_image(event)
         if state["mode"] == "brush":
-            snapshot()
-            stroke = {"width": state["brush"], "points": [[int(round(x)), int(round(y))]]}
-            page().manual.append(stroke)
-            state["stroke"] = stroke
-            # Paint the first dot right away (the image is redrawn on release).
-            r = max(1.0, float(state["brush"]) * state["scale"] / 2)
-            sx, sy = x * state["scale"] + state.get("ox", 0), y * state["scale"]
-            canvas.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#ff4040", outline="#ff4040")
+            start_stroke(event)
         elif state["mode"] == "erase":
             snapshot()
             state["erasing"] = True
@@ -1078,6 +1090,11 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
             bubble = bubble_at(x, y)
             if bubble is not None:
                 toggle(bubble)
+
+    def on_right_press(event: Any) -> None:
+        # Right-drag always paints, so the brush can be used without switching mode.
+        if not state["preview"]:
+            start_stroke(event)
 
     def on_motion(event: Any) -> None:
         if state["stroke"] is not None:
@@ -1145,12 +1162,18 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
     canvas.bind("<ButtonPress-1>", on_press)
     canvas.bind("<B1-Motion>", on_motion)
     canvas.bind("<ButtonRelease-1>", on_release)
+    canvas.bind("<ButtonPress-3>", on_right_press)
+    canvas.bind("<B3-Motion>", on_motion)
+    canvas.bind("<ButtonRelease-3>", on_release)
     root.bind("<Left>", lambda _e: go(-1))
     root.bind("<Right>", lambda _e: go(1))
     root.bind("<space>", toggle_preview)
-    root.bind("<b>", lambda _e: set_mode("brush"))
-    root.bind("<e>", lambda _e: set_mode("erase"))
-    root.bind("<v>", lambda _e: set_mode("select"))
+    for key in ("<b>", "<B>"):
+        root.bind(key, lambda _e: set_mode("brush"))
+    for key in ("<e>", "<E>"):
+        root.bind(key, lambda _e: set_mode("erase"))
+    for key in ("<v>", "<V>"):
+        root.bind(key, lambda _e: set_mode("select"))
     root.bind("<Control-z>", undo)
     root.bind("<bracketleft>", lambda _e: change_brush(-4))
     root.bind("<bracketright>", lambda _e: change_brush(4))

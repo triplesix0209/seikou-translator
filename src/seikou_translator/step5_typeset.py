@@ -1066,10 +1066,13 @@ def review_layout_gui(
     for key in ("<minus>", "<KP_Subtract>"):
         root.bind(key, shortcut(lambda: change_size(-1)))
     root.bind("<r>", shortcut(reset))
+    root.bind("<R>", shortcut(reset))
     root.bind("<bracketleft>", shortcut(lambda: change_line_spacing(-0.05)))
     root.bind("<bracketright>", shortcut(lambda: change_line_spacing(0.05)))
     root.bind("<b>", shortcut(toggle_boxes))
+    root.bind("<B>", shortcut(toggle_boxes))
     root.bind("<t>", shortcut(add_text))
+    root.bind("<T>", shortcut(add_text))
     root.bind("<Delete>", shortcut(delete_text))
     root.bind("<Left>", shortcut(lambda: go(-1)))
     root.bind("<Right>", shortcut(lambda: go(1)))

@@ -284,3 +284,48 @@ def test_manual_brush_strokes_are_saved_and_erased(tmp_path: Path) -> None:
     assert not np.array_equal(cleaned[54:67, 35:125], img[54:67, 35:125])
     assert np.array_equal(cleaned[200:260, 250:350], img[200:260, 250:350])
     assert load_manual(out_dir / MANUAL_FILE) == {"panel_001.png": strokes}
+
+
+def test_brush_strokes_from_review_are_saved_and_applied(tmp_path: Path) -> None:
+    """Strokes painted in the review window are written to manual_erase.json and used."""
+    from seikou_translator.step3_clean import MANUAL_FILE, load_manual
+
+    img, lines = _make_panel()
+    panels_dir = tmp_path / "step2"
+    panels_dir.mkdir()
+    Image.fromarray(img).save(panels_dir / "panel_001.png")
+    out_dir = tmp_path / "step3"
+
+    def review(results) -> bool:
+        results[0].manual.append({"width": 24, "points": [[240, 300], [300, 340], [340, 380]]})
+        return True
+
+    manifest = process_panels(panels_dir, out_dir, ocr_fn=lambda _img: lines, review_fn=review, log_fn=None)
+    assert manifest is not None
+    strokes = load_manual(out_dir / MANUAL_FILE)["panel_001.png"]
+    assert strokes[0]["width"] == 24 and len(strokes[0]["points"]) == 3
+    cleaned = np.asarray(Image.open(out_dir / "panel_001.png").convert("RGB"))
+    assert not np.array_equal(cleaned[295:385, 235:345], img[295:385, 235:345])
+
+
+def test_box_erase_cleans_text_the_ocr_missed() -> None:
+    """A narration box is repainted whole, so an undetected second line disappears too."""
+    from seikou_translator.step3_clean import clean_panel
+
+    rng = np.random.default_rng(13)
+    img = rng.integers(20, 100, size=(400, 500, 3), dtype=np.uint8)
+    cv2.rectangle(img, (80, 120), (420, 260), (255, 255, 255), -1)
+    # Two lines of dark glyphs; OCR only found the first one.
+    for y in (145, 205):
+        for x in range(110, 390, 32):
+            cv2.rectangle(img, (x, y), (x + 20, y + 28), (10, 10, 10), -1)
+    line = _line("identified line", 110, 140, 390, 180)
+
+    bubbles = detect_bubbles(img, [line])
+    assert [(b.kind, b.erase) for b in bubbles] == [("box", False)]
+    bubbles[0].erase = True
+    out = clean_panel(img, bubbles)
+
+    assert np.all(out[145:175, 110:390] == 255)  # detected line gone
+    assert np.all(out[205:235, 110:390] == 255)  # missed line gone as well
+    assert np.array_equal(out[118:121, 78:423], img[118:121, 78:423])  # box border untouched
