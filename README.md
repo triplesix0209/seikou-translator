@@ -141,9 +141,10 @@ Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ 
 .venv\Scripts\python.exe step6.py result/chap01/step5 --review
 ```
 
-- Mở ảnh chap đã ghép (từ `step5/chapter.jpg` hoặc các `chapter_*.jpg`) và cho phép chọn các đường cắt ngang: **bấm** vào ảnh để thêm đường cắt, **kéo** đường cắt để dời, **chuột phải** lên đường cắt để xóa, `Ctrl+Z` hoàn tác, `Enter` lưu, `Esc` hủy.
-- Nút **Auto split** cắt đều theo số px nhập bên cạnh (mặc định 20000 px). Có thể chạy không cần cửa sổ: `--cuts 12000,26000` hoặc `--split-every 20000`.
-- Không có đường cắt nào = giữ nguyên chap thành một ảnh duy nhất. Kết quả trong `result/<chap>/step6/`: `chapter.jpg` hoặc `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (các đường cắt đã chọn, dùng lại cho lần chạy sau).
+- Mở ảnh chap đã ghép và hiển thị các **đường biên panel của Bước 5** bằng nét đứt. **Bấm** lên một đường biên để thêm/bỏ điểm cắt tại đúng ranh giới panel — không bao giờ cắt ngang hình. **Cột thước (ruler) bên trái** hiển thị mốc tọa độ px, vạch xanh = biên panel, vạch đỏ = điểm cắt đã chọn; rê chuột trên ảnh để xem chính xác tọa độ Y. `Ctrl+Z` hoàn tác, `Enter` lưu, `Esc` hủy.
+- Nút **Auto split, parts <= N px** tự chọn các đường biên panel sao cho mỗi phần không vượt quá N px (mặc định 20000 px); nếu một panel đơn lẻ dài hơn N thì panel đó thành một phần riêng. Nút **Cut at every panel edge** cắt ở mọi ranh giới panel.
+- Có thể chạy không cần cửa sổ: `--cuts 12000,26000` (tự làm tròn về đường biên panel gần nhất) hoặc `--split-every 20000` (giới hạn chiều cao mỗi phần, cắt tại biên panel).
+- Không có điểm cắt nào = giữ nguyên chap thành một ảnh duy nhất. Kết quả trong `result/<chap>/step6/`: `chapter.jpg` hoặc `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (các điểm cắt + `panel_boundaries`, dùng lại cho lần chạy sau).
 
 ## Chạy test
 

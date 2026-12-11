@@ -233,9 +233,9 @@ exit /b %errorlevel%
 
 :step6
 echo.
-echo [Step 6] Split the long chapter -^> %SPLIT_DIR%
-echo Click the image to place cut lines, drag a line to move it, right-click a line to remove it.
-echo Press Enter to save (no cuts = keep the chapter as one image).
+echo [Step 6] Split the long chapter at Step 5 panel boundaries -^> %SPLIT_DIR%
+echo Click a dashed panel edge to add/remove a cut there (never cuts through artwork).
+echo Auto split keeps each part under N px; Enter saves (no cuts = keep the chapter whole).
 "%PY%" step6.py "%FINAL_DIR%" -o "%SPLIT_DIR%" --review
 exit /b %errorlevel%
 

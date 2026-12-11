@@ -10,10 +10,13 @@ from PIL import Image
 
 from seikou_translator.step6_split import (
     chapter_files,
+    choose_boundaries_for_max,
     load_chapter,
     load_cuts,
     main,
     normalize_cuts,
+    panel_boundaries,
+    panel_files,
     split_bounds,
 )
 
@@ -67,3 +70,57 @@ def test_main_writes_numbered_parts_and_remembers_cuts(tmp_path: Path) -> None:
     assert (out / "chapter.png").exists()
     assert not list(out.glob("chapter_*.png"))
     assert Image.open(out / "chapter.png").size == (20, 300)
+
+
+def _panel_chapter(tmp_path: Path) -> tuple[Path, np.ndarray]:
+    """A Step 5 output with 3 panels (100 + 150 + 50 px) and the stitched chapter."""
+    step5 = tmp_path / "step5"
+    step5.mkdir()
+    img = _chapter(step5 / "chapter.png", 300)
+    panels = [("panel_001.png", 0, 100), ("panel_002.png", 100, 250), ("panel_003.png", 250, 300)]
+    for name, y0, y1 in panels:
+        Image.fromarray(img[y0:y1]).save(step5 / name)
+    (step5 / "layout.json").write_text(
+        json.dumps(
+            {
+                "panels": [{"filename": name} for name, _, _ in panels],
+                "chapter_files": ["chapter.png"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return step5, img
+
+
+def test_panel_boundaries_and_snapping(tmp_path: Path) -> None:
+    step5, _img = _panel_chapter(tmp_path)
+    assert [p.name for p in panel_files(step5)] == ["panel_001.png", "panel_002.png", "panel_003.png"]
+    assert panel_boundaries(step5, 300) == [100, 250]
+    # Free rows snap to the nearest panel edge.
+    assert normalize_cuts([90, 240], 300, boundaries=[100, 250]) == [100, 250]
+    # Auto split groups whole panels and never cuts through one.
+    assert choose_boundaries_for_max([100, 250], 300, 250) == [250]
+    assert choose_boundaries_for_max([100, 250], 300, 160) == [100, 250]
+
+
+def test_main_uses_panel_boundaries(tmp_path: Path) -> None:
+    step5, _img = _panel_chapter(tmp_path)
+    out = tmp_path / "step6"
+
+    assert main([str(step5), "-o", str(out), "--cuts", "90,240", "--format", "png"]) == 0
+    parts = sorted(out.glob("chapter_*.png"))
+    assert [Image.open(p).size for p in parts] == [(20, 100), (20, 150), (20, 50)]
+    cuts = json.loads((out / "cuts.json").read_text(encoding="utf-8"))
+    assert cuts["cuts"] == [100, 250]
+    assert cuts["panel_boundaries"] == [100, 250]
+
+    # --split-every keeps each part at or below the limit, using panel edges.
+    assert main([str(step5), "-o", str(out), "--split-every", "250", "--format", "png"]) == 0
+    parts = sorted(out.glob("chapter_*.png"))
+    assert [Image.open(p).size for p in parts] == [(20, 250), (20, 50)]
+
+    # No chapter image (e.g. Step 5 --no-stitch): rebuild the strip from the panels.
+    (step5 / "chapter.png").unlink()
+    assert main([str(step5), "-o", str(out), "--split-every", "250", "--format", "png"]) == 0
+    parts = sorted(out.glob("chapter_*.png"))
+    assert [Image.open(p).size for p in parts] == [(20, 250), (20, 50)]
