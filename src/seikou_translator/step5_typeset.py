@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -140,6 +141,7 @@ class Override:
     line_spacing: float | None = None
     width: int | None = None  # manual text box size (image px); None = fit the bubble shape
     height: int | None = None
+    rotation: float = 0.0  # degrees, positive = clockwise
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {"dx": self.dx, "dy": self.dy}
@@ -149,12 +151,14 @@ class Override:
             data["line_spacing"] = round(self.line_spacing, 2)
         if self.width is not None and self.height is not None:
             data["width"], data["height"] = int(self.width), int(self.height)
+        if self.rotation:
+            data["rotation"] = round(float(self.rotation), 1)
         return data
 
     def is_default(self) -> bool:
         return (
             self.size is None and not self.dx and not self.dy and self.line_spacing is None
-            and self.width is None and self.height is None
+            and self.width is None and self.height is None and not self.rotation
         )
 
 
@@ -403,6 +407,42 @@ def fill_missing_text_colors(doc: dict[str, Any], original_dir: Path | None) -> 
             b["text_color"] = list(color) if color else None
 
 
+def _rotate_point(x: float, y: float, cx: float, cy: float, angle: float) -> tuple[float, float]:
+    """Rotate (x, y) around (cx, cy) by ``angle`` degrees (positive = clockwise on screen)."""
+    rad = math.radians(angle)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    dx, dy = x - cx, y - cy
+    return cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a
+
+
+def _draw_rotated_block(
+    pil: Image.Image,
+    layout: Layout,
+    font: ImageFont.FreeTypeFont,
+    color: tuple[int, int, int],
+    stroke: tuple[int, int, int] | None,
+    stroke_w: int,
+    rotation: float,
+) -> None:
+    """Draw the whole wrapped block on a transparent layer, rotate it, paste at the centre."""
+    pad = max(6, int(layout.size * 0.3), int(stroke_w) + 2)
+    widest = max((font.getlength(line) for line in layout.lines), default=0.0)
+    block_w = max(1, int(math.ceil(widest)) + 2 * pad + 2 * stroke_w)
+    block_h = max(1, int(math.ceil(layout.line_height * len(layout.lines))) + 2 * pad + 2 * stroke_w)
+    block = Image.new("RGBA", (block_w, block_h), (0, 0, 0, 0))
+    block_draw = ImageDraw.Draw(block)
+    for i, line in enumerate(layout.lines):
+        y = pad + i * layout.line_height + layout.line_height / 2
+        block_draw.text(
+            (block_w / 2, y), line, font=font, fill=color, anchor="mm",
+            stroke_width=stroke_w, stroke_fill=stroke,
+        )
+    # Pillow rotates counter-clockwise for positive angles; ours are clockwise.
+    rotated = block.rotate(-rotation, resample=Image.BICUBIC, expand=True)
+    cx, cy = layout.center
+    pil.paste(rotated, (int(round(cx - rotated.width / 2)), int(round(cy - rotated.height / 2))), rotated)
+
+
 def render_panel(
     image: np.ndarray,
     entries: list[Entry],
@@ -418,11 +458,16 @@ def render_panel(
         text = str(entry.get("translation", "")).strip()
         if not text:
             continue
+        override = (overrides or {}).get(entry["id"])
         mask = region_mask(entry, image.shape[:2])
-        layout = layout_text(text, mask, font_path, (overrides or {}).get(entry["id"]), line_spacing=line_spacing)
+        layout = layout_text(text, mask, font_path, override, line_spacing=line_spacing)
         layouts[entry["id"]] = layout
         font = _font(font_path, layout.size)
         color, stroke, stroke_w = _text_colors(entry)
+        rotation = float(override.rotation) if override is not None else 0.0
+        if abs(rotation) > 0.01:
+            _draw_rotated_block(pil, layout, font, color, stroke, stroke_w, rotation)
+            continue
         cx, cy = layout.center
         top = cy - layout.line_height * len(layout.lines) / 2
         for i, line in enumerate(layout.lines):
@@ -545,8 +590,9 @@ def load_overrides(path: Path) -> dict[str, Override]:
     data = json.loads(path.read_text(encoding="utf-8"))
     return {
         k: Override(
-            size=v.get("size"), dx=int(v.get("dx", 0)), dy=int(v.get("dy", 0)), line_spacing=v.get("line_spacing"),
-            width=v.get("width"), height=v.get("height"),
+            size=v.get("size"), dx=int(v.get("dx", 0)), dy=int(v.get("dy", 0)),
+            line_spacing=v.get("line_spacing"), width=v.get("width"), height=v.get("height"),
+            rotation=float(v.get("rotation", 0) or 0),
         )
         for k, v in data.items()
     }
@@ -621,11 +667,11 @@ def review_layout_gui(
     root.configure(bg="#222")
     root.geometry("1220x920")
     state: dict[str, Any] = {"page": 0, "photo": None, "ok": False, "sel": None, "drag": None,
-                             "layouts": {}, "scale": 1.0, "boxes": True}
+                             "layouts": {}, "scale": 1.0, "boxes": True, "updating_rotation": False}
 
     tk.Label(
         root,
-        text="Click a text = select   |   drag = move   |   drag yellow handles = resize box   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   R = reset   |   "
+        text="Click a text = select   |   drag = move   |   drag yellow handles = resize box   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   Q / W = rotate   |   R = reset   |   "
         "B = show/hide boxes   |   T = add free text   |   Del = delete free text   |   Left/Right = panel   |   Ctrl+S = save   |   Esc = cancel",
         bg="#222", fg="#ddd", font=("Segoe UI", 10),
     ).pack(side="top", fill="x", pady=4)
@@ -741,6 +787,83 @@ def review_layout_gui(
         textvariable=lh_var, command=on_global_lh,
     ).pack(side="left", padx=6)
     lh_var.trace_add("write", on_global_lh)
+
+    # ---- rotation of the selected text block (positive = clockwise) ----
+    rot_row = tk.Frame(font_box, bg="#222")
+    rot_row.pack(fill="x", pady=(6, 0))
+    tk.Label(rot_row, text="Rotation:", bg="#222", fg="#ddd", font=("Segoe UI", 10)).pack(side="left")
+    rotation_var = tk.StringVar(value="0")
+    rotation_spin = tk.Spinbox(
+        rot_row, from_=-180, to=180, increment=5, format="%.0f", width=5,
+        textvariable=rotation_var,
+    )
+    rotation_spin.pack(side="left", padx=6)
+    tk.Label(rot_row, text="°", bg="#222", fg="#ddd", font=("Segoe UI", 10)).pack(side="left")
+    rotation_buttons: list[tk.Button] = []
+
+    def normalize_angle(value: float) -> float:
+        return round((value + 180.0) % 360.0 - 180.0, 1)
+
+    def current_rotation() -> float:
+        ov = overrides.get(state["sel"]) if state["sel"] else None
+        return float(ov.rotation) if ov else 0.0
+
+    def sync_rotation_control(angle: float | None = None, enabled: bool | None = None) -> None:
+        if angle is None:
+            angle = current_rotation()
+        if enabled is None:
+            enabled = bool(state["sel"])
+        state["updating_rotation"] = True
+        rotation_var.set(f"{angle:g}")
+        state["updating_rotation"] = False
+        rotation_spin.configure(state="normal" if enabled else "disabled")
+        for button in rotation_buttons:
+            button.configure(state="normal" if enabled else "disabled")
+
+    def on_rotation_changed(*_args: Any) -> None:
+        if state.get("updating_rotation") or not state["sel"]:
+            return
+        try:
+            value = normalize_angle(float(rotation_var.get()))
+        except ValueError:
+            return
+        ov = overrides.setdefault(state["sel"], Override())
+        if abs(ov.rotation - value) < 0.05:
+            return
+        ov.rotation = value
+        render()
+
+    def rotate_by(delta: float) -> None:
+        if not state["sel"]:
+            return
+        ov = overrides.setdefault(state["sel"], Override())
+        ov.rotation = normalize_angle(ov.rotation + delta)
+        sync_rotation_control(ov.rotation, True)
+        render()
+
+    def reset_rotation() -> None:
+        if not state["sel"]:
+            return
+        ov = overrides.get(state["sel"])
+        if ov is not None:
+            ov.rotation = 0.0
+        sync_rotation_control(0.0, True)
+        render()
+
+    for label, delta in (("-15", -15.0), ("+15", 15.0)):
+        button = tk.Button(
+            rot_row, text=label, command=lambda d=delta: rotate_by(d), font=("Segoe UI", 8),
+            state="disabled",
+        )
+        button.pack(side="left", padx=1)
+        rotation_buttons.append(button)
+    zero_button = tk.Button(
+        rot_row, text="0°", command=reset_rotation, font=("Segoe UI", 8), state="disabled"
+    )
+    zero_button.pack(side="left", padx=(8, 1))
+    rotation_buttons.append(zero_button)
+    rotation_var.trace_add("write", on_rotation_changed)
+    rotation_spin.bind("<FocusOut>", lambda _e: sync_rotation_control())
     tk.Button(font_row, text="Browse...", command=browse_font, font=("Segoe UI", 8)).pack(side="left", before=use_global_btn)
 
     info = tk.Label(right, bg="#222", fg="#fff", font=("Segoe UI", 11), anchor="nw", justify="left", wraplength=360)
@@ -786,16 +909,33 @@ def review_layout_gui(
             lay = layouts.get(entry["id"])
             if lay is None:
                 continue
-            x, y, bw, bh = (v * scale for v in lay.box)
+            bx, by, bw, bh = lay.box
+            angle = float((overrides.get(entry["id"]) or Override()).rotation)
             sel = entry["id"] == state["sel"]
             if state["boxes"] or sel or lay.overflow:
                 color = "#ffd400" if sel else ("#ff3b3b" if lay.overflow else "#3af")
-                canvas.create_rectangle(x - 3, y - 3, x + bw + 3, y + bh + 3, outline=color,
-                                        width=3 if sel else 1, dash=() if sel else (4, 3))
+                if abs(angle) < 0.01:
+                    canvas.create_rectangle(
+                        bx * scale - 3, by * scale - 3, (bx + bw) * scale + 3, (by + bh) * scale + 3,
+                        outline=color, width=3 if sel else 1, dash=() if sel else (4, 3),
+                    )
+                else:
+                    cx, cy = lay.center
+                    pts: list[float] = []
+                    for px, py in ((bx - 3, by - 3), (bx + bw + 3, by - 3),
+                                   (bx + bw + 3, by + bh + 3), (bx - 3, by + bh + 3)):
+                        rx, ry = _rotate_point(px, py, cx, cy, angle)
+                        pts.extend((rx * scale, ry * scale))
+                    canvas.create_polygon(
+                        pts, fill="", outline=color, width=3 if sel else 1, dash=() if sel else (4, 3)
+                    )
             if sel:
-                for hx, hy in handle_points((x - 3, y - 3, bw + 6, bh + 6)).values():
-                    canvas.create_rectangle(hx - HANDLE, hy - HANDLE, hx + HANDLE, hy + HANDLE,
-                                            fill="#ffd400", outline="#000")
+                cx, cy = lay.center
+                for hx, hy in handle_points((bx - 3, by - 3, bw + 6, bh + 6)).values():
+                    rx, ry = _rotate_point(hx, hy, cx, cy, angle)
+                    rx, ry = rx * scale, ry * scale
+                    canvas.create_oval(rx - HANDLE, ry - HANDLE, rx + HANDLE, ry + HANDLE,
+                                       fill="#ffd400", outline="#000")
         place_centered(canvas, state, pil.width, pil.height)
         canvas.yview_moveto(y_view)
         root.title(f"Step 5 - typesetting - panel {state['page'] + 1}/{len(pages)}")
@@ -822,6 +962,7 @@ def review_layout_gui(
                 f"Offset: dx={ov.dx}, dy={ov.dy}",
                 (f"Text box: {ov.width} x {ov.height}  (manual, R = auto)" if ov.width and ov.height
                  else "Text box: auto (drag the yellow handles to resize)"),
+                f"Rotation: {ov.rotation:g}°  (Q/W or the box above)",
             ]
         else:
             lines.append("Click a text block to adjust or edit it.")
@@ -834,6 +975,8 @@ def review_layout_gui(
         if state.get("edit_id") == sid:
             return
         state["edit_id"] = sid
+        ov = overrides.get(sid) if sid else None
+        sync_rotation_control(float(ov.rotation) if ov is not None else 0.0, enabled=sel is not None)
         text_edit.configure(state="normal")
         text_edit.delete("1.0", "end")
         if sel is None:
@@ -875,8 +1018,10 @@ def review_layout_gui(
             lay = state["layouts"].get(entry["id"])
             if lay is None:
                 continue
+            angle = float((overrides.get(entry["id"]) or Override()).rotation)
+            lx, ly = _rotate_point(x, y, lay.center[0], lay.center[1], -angle)
             bx, by, bw, bh = lay.box
-            if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
+            if bx - 10 <= lx <= bx + bw + 10 and by - 10 <= ly <= by + bh + 10:
                 best = entry["id"]
         return best
 
@@ -885,15 +1030,19 @@ def review_layout_gui(
                 canvas.canvasy(event.y) / state["scale"])
 
     def handle_at(event: Any) -> str | None:
-        """Which resize handle of the selected box is under the mouse, if any."""
+        """Which resize handle of the selected (possibly rotated) box is under the mouse."""
         lay = state["layouts"].get(state["sel"]) if state["sel"] else None
         if lay is None:
             return None
         x, y = to_image(event)
+        ov = overrides.get(state["sel"])
+        angle = float(ov.rotation) if ov is not None else 0.0
+        cx, cy = lay.center
         bx, by, bw, bh = lay.box
         pad = 3 / state["scale"]
         reach = (HANDLE + 3) / state["scale"]
         for name, (hx, hy) in handle_points((bx - pad, by - pad, bw + 2 * pad, bh + 2 * pad)).items():
+            hx, hy = _rotate_point(hx, hy, cx, cy, angle)
             if abs(x - hx) <= reach and abs(y - hy) <= reach:
                 return name
         return None
@@ -903,7 +1052,7 @@ def review_layout_gui(
         if handle:
             lay = state["layouts"][state["sel"]]
             ov = overrides.setdefault(state["sel"], Override())
-            state["resize"] = (handle, to_image(event), lay.box, ov.dx, ov.dy)
+            state["resize"] = (handle, to_image(event), lay.box, ov.dx, ov.dy, float(ov.rotation), lay.center)
             state["drag"] = None
             return
         state["resize"] = None
@@ -912,22 +1061,35 @@ def review_layout_gui(
         render()
 
     def on_resize(event: Any) -> None:
-        handle, (mx0, my0), (bx, by, bw, bh), dx0, dy0 = state["resize"]
+        handle, (mx0, my0), (bx, by, bw, bh), dx0, dy0, angle, (cx0, cy0) = state["resize"]
         mx, my = to_image(event)
+        rad = math.radians(angle)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+
+        def to_local(px: float, py: float) -> tuple[float, float]:
+            dx, dy = px - cx0, py - cy0
+            return dx * cos_a + dy * sin_a, -dx * sin_a + dy * cos_a
+
+        lx0, ly0 = to_local(mx0, my0)
+        lx, ly = to_local(mx, my)
+        dmx, dmy = lx - lx0, ly - ly0
         x0, y0, x1, y1 = float(bx), float(by), float(bx + bw), float(by + bh)
         if "w" in handle:
-            x0 = min(x1 - MIN_BOX, x0 + mx - mx0)
+            x0 = min(x1 - MIN_BOX, x0 + dmx)
         if "e" in handle:
-            x1 = max(x0 + MIN_BOX, x1 + mx - mx0)
+            x1 = max(x0 + MIN_BOX, x1 + dmx)
         if "n" in handle:
-            y0 = min(y1 - MIN_BOX, y0 + my - my0)
+            y0 = min(y1 - MIN_BOX, y0 + dmy)
         if "s" in handle:
-            y1 = max(y0 + MIN_BOX, y1 + my - my0)
+            y1 = max(y0 + MIN_BOX, y1 + dmy)
         ov = overrides.setdefault(state["sel"], Override())
         ov.width, ov.height = int(round(x1 - x0)), int(round(y1 - y0))
-        # The box is centred on (auto centre + offset): move the offset with the box centre.
-        ov.dx = int(round(dx0 + (x0 + x1) / 2 - (bx + bw / 2)))
-        ov.dy = int(round(dy0 + (y0 + y1) / 2 - (by + bh / 2)))
+        # The box is centred on (auto centre + offset). With a rotated box the centre
+        # must move along the rotated local delta so the dragged edge follows the mouse.
+        local_cx = (x0 + x1) / 2 - cx0
+        local_cy = (y0 + y1) / 2 - cy0
+        ov.dx = int(round(dx0 + local_cx * cos_a - local_cy * sin_a))
+        ov.dy = int(round(dy0 + local_cx * sin_a + local_cy * cos_a))
         render()
 
     def on_hover(event: Any) -> None:
@@ -973,6 +1135,7 @@ def review_layout_gui(
     def reset(_e: Any = None) -> None:
         if state["sel"]:
             overrides.pop(state["sel"], None)
+            sync_rotation_control(0.0, True)
             render()
 
     def add_text(_e: Any = None) -> None:
@@ -996,6 +1159,7 @@ def review_layout_gui(
             if selected_override is not None and selected_override.line_spacing is not None
             else None
         )
+        own_rotation = float(selected_override.rotation) if selected_override is not None else 0.0
         line_spacing = (
             own_line_spacing if own_line_spacing is not None
             else float(style.get("line_spacing", DEFAULT_LINE_SPACING))
@@ -1012,7 +1176,7 @@ def review_layout_gui(
         y = int(round(min(max(0.0, view_y - box_h / 2), height - box_h)))
         job.entries.append(free_entry(job.name, n, text.strip(), [x, y, box_w, box_h], fid))
         overrides[fid] = Override(
-            size=size, line_spacing=own_line_spacing, width=box_w, height=box_h
+            size=size, line_spacing=own_line_spacing, width=box_w, height=box_h, rotation=own_rotation
         )
         state["sel"] = fid
         state["edit_id"] = None
@@ -1074,6 +1238,10 @@ def review_layout_gui(
     root.bind("<t>", shortcut(add_text))
     root.bind("<T>", shortcut(add_text))
     root.bind("<Delete>", shortcut(delete_text))
+    root.bind("<q>", shortcut(lambda: rotate_by(-5)))
+    root.bind("<Q>", shortcut(lambda: rotate_by(-5)))
+    root.bind("<w>", shortcut(lambda: rotate_by(5)))
+    root.bind("<W>", shortcut(lambda: rotate_by(5)))
     root.bind("<Left>", shortcut(lambda: go(-1)))
     root.bind("<Right>", shortcut(lambda: go(1)))
     canvas.bind("<ButtonPress-1>", lambda _e: canvas.focus_set(), add="+")
@@ -1136,7 +1304,11 @@ def write_outputs(
                 "filename": f"{stem}.{ext}",
                 "font": job_font,
                 "texts": [
-                    {"id": k, "size": v.size, "box": list(v.box), "lines": v.lines, "overflow": v.overflow}
+                    {
+                        "id": k, "size": v.size, "box": list(v.box), "lines": v.lines,
+                        "overflow": v.overflow,
+                        "rotation": float((overrides.get(k) or Override()).rotation),
+                    }
                     for k, v in layouts.items()
                 ],
             }

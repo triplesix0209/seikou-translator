@@ -355,3 +355,51 @@ def test_review_can_add_and_save_free_text(tmp_path: Path, monkeypatch) -> None:
     assert saved["panel_001.png"][0]["bbox"] == [30, 380, 240, 90]
     out = np.asarray(Image.open(chap / "step5" / "panel_001.png").convert("RGB"))
     assert np.any(out[380:470, 30:270] != img[380:470, 30:270])
+
+
+def test_rotation_roundtrip_and_render() -> None:
+    """Text blocks can be rotated; the angle is saved in overrides.json."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "overrides.json"
+        save_overrides(path, {"a": Override(rotation=35.5), "b": Override()})
+        loaded = load_overrides(path)
+        assert set(loaded) == {"a"} and abs(loaded["a"].rotation - 35.5) < 1e-6
+
+    img = np.full((500, 500, 3), 120, dtype=np.uint8)
+    entry = {
+        "id": "free_1", "type": "free", "text": "", "translation": "WWWWWWWWWWWWWWWW",
+        "erased": True, "bbox": [100, 220, 300, 60],
+    }
+    box = Override(size=20, width=300, height=60)
+    out0, lay0 = render_panel(img, [entry], FONT, {"free_1": box})
+    out90, lay90 = render_panel(img, [entry], FONT, {"free_1": Override(size=20, width=300, height=60, rotation=90)})
+    assert lay0["free_1"].size == lay90["free_1"].size
+    changed0 = np.any(out0 != img, axis=2)
+    changed90 = np.any(out90 != img, axis=2)
+    ys0, xs0 = np.nonzero(changed0)
+    ys90, xs90 = np.nonzero(changed90)
+    assert xs0.max() - xs0.min() > ys0.max() - ys0.min()  # horizontal text
+    assert ys90.max() - ys90.min() > xs90.max() - xs90.min()  # rotated text becomes tall
+
+
+def test_main_applies_saved_rotation(tmp_path: Path) -> None:
+    img, entry = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    Image.fromarray(img).save(chap / "step3" / "panel_001.png")
+    doc = {"panels": [{"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]}]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    (chap / "step5").mkdir()
+    (chap / "step5" / "overrides.json").write_text(
+        json.dumps({"p001_b01": {"dx": 0, "dy": 0, "size": 20, "width": 300, "height": 120, "rotation": 90}}),
+        encoding="utf-8",
+    )
+
+    assert main([str(chap / "step4"), "--font", FONT]) == 0
+    report = json.loads((chap / "step5" / "layout.json").read_text(encoding="utf-8"))
+    assert report["panels"][0]["texts"][0]["rotation"] == 90.0
+    out = np.asarray(Image.open(chap / "step5" / "panel_001.png").convert("RGB"))
+    assert np.any(out != img)
