@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Seikou Translator (Administrator)",
+      "type": "PowerShell",
+      "request": "launch",
+      "script": "${workspaceFolder}/tools/run_as_admin.ps1",
+      "args": [],
+      "createTemporaryIntegratedConsole": true
+    }
+  ]
+}

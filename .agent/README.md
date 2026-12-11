@@ -134,6 +134,7 @@ Typeset `panel_XXX.png`, `chapter.jpg` (or `chapter_NN.jpg` chunks of 60000 px),
 
 - **Language:** The user communicates in **Vietnamese** — respond concisely in Vietnamese.
 - **run.bat elevation:** at startup it prompts "Press F5 to run as Administrator / any other key = normal"; F5 relaunches itself through `Start-Process -Verb RunAs` (needed for Androws, which runs elevated).
+- **VS Code F5:** `.vscode/launch.json` has the default config **Run Seikou Translator (Administrator)** (`type: PowerShell`). It runs `tools/run_as_admin.ps1`, which starts `run.bat` elevated via UAC in a separate console. When `run.bat` itself is the active editor, the Batch Runner extension's F5 starts the batch in the integrated terminal; `run.bat` detects VS Code (`TERM_PROGRAM` / `VSCODE_*`) and relaunches itself elevated. `powershell -File tools/run_as_admin.ps1 -DryRun` prints the command without launching.
 - **Step 1 Defaults & Region:**
   - Default `--scroll-amount` is `1200` (recently doubled from `600` per user request).
   - User's tested capture region excluding the 41px Tencent Comic window header is `--region 1342 43 1012 1347`.

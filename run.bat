@@ -9,11 +9,28 @@ rem the reader app, e.g. Androws, itself runs as Administrator).
 set "IS_ADMIN="
 for /f %%A in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)" 2^>nul') do set "IS_ADMIN=%%A"
 if /i "%IS_ADMIN%"=="True" goto :elevation_done
+
+rem When started by VS Code (F5 on run.bat, terminal, task), go straight to
+rem Administrator mode instead of asking for another key press.
+set "FROM_VSCODE="
+if /i "%TERM_PROGRAM%"=="vscode" set "FROM_VSCODE=1"
+if defined VSCODE_INJECTION set "FROM_VSCODE=1"
+if defined VSCODE_IPC_HOOK_CLI set "FROM_VSCODE=1"
+if defined VSCODE_GIT_ASKPASS_NODE set "FROM_VSCODE=1"
+if defined VSCODE_PID set "FROM_VSCODE=1"
+if defined FROM_VSCODE (
+    echo.
+    echo   Running inside VS Code - relaunching as Administrator...
+    goto :do_elevate
+)
+
 echo.
 echo   Press F5 to run as Administrator (required for apps like Androws)
 echo   Any other key continues normally.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $k = [Console]::ReadKey($true); if ($k.Key -eq 'F5') { exit 0 } } catch {}; exit 1"
 if errorlevel 1 goto :elevation_done
+
+:do_elevate
 set "SELF=%~f0"
 set "SEIKOU_ARGS=%*"
 echo Relaunching with Administrator rights...
