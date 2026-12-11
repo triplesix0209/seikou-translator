@@ -18,6 +18,7 @@ from seikou_translator.ui import bind_recenter, place_centered
 
 OVERRIDES_FILE = "overrides.json"
 STYLE_FILE = "style.json"
+FREE_TEXTS_FILE = "free_texts.json"
 DEFAULT_LINE_SPACING = 1.18  # line height = font size x this
 VIETNAMESE_SAMPLE = "ạỡừẫđ"
 FONT_CANDIDATES = [
@@ -188,7 +189,10 @@ def region_mask(entry: Entry, shape: tuple[int, int]) -> np.ndarray:
     """Area available for text: the bubble polygon (or the text box for free text)."""
     mask = np.zeros(shape, dtype=np.uint8)
     poly = entry.get("polygon") or []
-    if entry.get("type") in ("bubble", "box") and len(poly) >= 3:
+    if entry.get("type") == "free":
+        x, y, w, h = entry.get("bbox") or (0, 0, 0, 0)
+        cv2.rectangle(mask, (int(x), int(y)), (int(x + w), int(y + h)), 1, -1)
+    elif entry.get("type") in ("bubble", "box") and len(poly) >= 3:
         cv2.fillPoly(mask, [np.asarray(poly, dtype=np.int32)], 1)
     else:
         x, y, w, h = entry.get("text_bbox") or entry.get("bbox") or (0, 0, 0, 0)
@@ -442,6 +446,80 @@ def translated_entries(panel: dict[str, Any]) -> list[Entry]:
     ]
 
 
+def free_entry(
+    panel_name: str,
+    index: int,
+    text: str,
+    bbox: list[int] | tuple[int, int, int, int],
+    entry_id: str | None = None,
+) -> Entry:
+    """A text block typed by the user in the Step 5 window (not tied to a speech bubble)."""
+    x, y, w, h = (int(v) for v in bbox)
+    w, h = max(1, w), max(1, h)
+    return {
+        "id": entry_id or f"free_{Path(panel_name).stem}_{index:02d}",
+        "type": "free",
+        "text": "",
+        "translation": str(text),
+        "erased": True,
+        "free": True,
+        "bbox": [x, y, w, h],
+        "polygon": [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+    }
+
+
+def load_free_texts(path: Path) -> dict[str, list[Entry]]:
+    """Load free text added in Step 5: {panel filename: [{id, text, bbox}, ...]}."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, list[Entry]] = {}
+    for panel_name, items in raw.items():
+        entries: list[Entry] = []
+        for i, item in enumerate(items or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            try:
+                bbox = [int(v) for v in (item.get("bbox") or [0, 0, 0, 0])[:4]]
+            except (TypeError, ValueError):
+                continue
+            if len(bbox) != 4 or bbox[2] <= 0 or bbox[3] <= 0:
+                continue
+            entries.append(
+                free_entry(
+                    str(panel_name), i, str(item.get("text", "")), bbox,
+                    str(item.get("id") or "") or None,
+                )
+            )
+        if entries:
+            result[str(panel_name)] = entries
+    return result
+
+
+def save_free_texts(path: Path, jobs: list[PanelJob]) -> None:
+    """Persist the free texts (content + insertion box) next to the other Step 5 settings."""
+    data: dict[str, list[dict[str, Any]]] = {}
+    for job in jobs:
+        items = [
+            {
+                "id": entry["id"],
+                "text": str(entry.get("translation", "")),
+                "bbox": [int(v) for v in (entry.get("bbox") or [0, 0, 0, 0])],
+            }
+            for entry in job.entries if entry.get("type") == "free"
+        ]
+        if items:
+            data[job.name] = items
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if data or path.exists():
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def translation_snapshot(doc: dict[str, Any]) -> dict[str, str]:
     """Map region id -> translation, to tell which texts were edited in the review window."""
     return {
@@ -486,12 +564,18 @@ class PanelJob:
     entries: list[Entry] = field(default_factory=list)
 
 
-def load_jobs(doc: dict[str, Any], cleaned_dir: Path) -> list[PanelJob]:
+def load_jobs(
+    doc: dict[str, Any],
+    cleaned_dir: Path,
+    free_texts: dict[str, list[Entry]] | None = None,
+) -> list[PanelJob]:
     jobs = []
     for panel in doc.get("panels", []):
         with Image.open(cleaned_dir / panel["filename"]) as img:
             image = np.asarray(img.convert("RGB"), dtype=np.uint8)
-        jobs.append(PanelJob(panel["filename"], image, translated_entries(panel)))
+        entries = translated_entries(panel)
+        entries += list((free_texts or {}).get(panel["filename"], []))
+        jobs.append(PanelJob(panel["filename"], image, entries))
     return jobs
 
 
@@ -526,7 +610,7 @@ def review_layout_gui(
 ) -> bool:
     """Adjust font (style["font"]), size (+/-, wheel+Ctrl) and position (drag). False = cancelled."""
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog, simpledialog, ttk
     from PIL import ImageTk
 
     pages = [j for j in jobs if j.entries]
@@ -542,7 +626,7 @@ def review_layout_gui(
     tk.Label(
         root,
         text="Click a text = select   |   drag = move   |   drag yellow handles = resize box   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   R = reset   |   "
-        "B = show/hide boxes   |   Left/Right = panel   |   Ctrl+S = save   |   Esc = cancel",
+        "B = show/hide boxes   |   T = add free text   |   Del = delete free text   |   Left/Right = panel   |   Ctrl+S = save   |   Esc = cancel",
         bg="#222", fg="#ddd", font=("Segoe UI", 10),
     ).pack(side="top", fill="x", pady=4)
 
@@ -891,6 +975,61 @@ def review_layout_gui(
             overrides.pop(state["sel"], None)
             render()
 
+    def add_text(_e: Any = None) -> None:
+        """Add a free text block at the centre of the visible area, with the current style."""
+        text = simpledialog.askstring("Add text", "Text to add:", parent=root)
+        if text is None or not text.strip():
+            return
+        job = page()
+        used = {e["id"] for e in job.entries}
+        n = 1
+        while f"free_{Path(job.name).stem}_{n:02d}" in used:
+            n += 1
+        fid = f"free_{Path(job.name).stem}_{n:02d}"
+        # Inherit the font size and line height that are in use right now.
+        selected_layout = state["layouts"].get(state["sel"]) if state["sel"] else None
+        selected_override = overrides.get(state["sel"]) if state["sel"] else None
+        any_layout = next(iter(state["layouts"].values()), None)
+        size = (selected_layout or any_layout).size if (selected_layout or any_layout) else 24
+        own_line_spacing = (
+            selected_override.line_spacing
+            if selected_override is not None and selected_override.line_spacing is not None
+            else None
+        )
+        line_spacing = (
+            own_line_spacing if own_line_spacing is not None
+            else float(style.get("line_spacing", DEFAULT_LINE_SPACING))
+        )
+        height, width = job.image.shape[:2]
+        box_w = max(100, min(width - 20, int(width * 0.5)))
+        box_h = max(60, int(round(size * line_spacing * 3)))
+        box_w, box_h = min(box_w, width), min(box_h, height)
+        view_x = (canvas.canvasx(max(1, canvas.winfo_width() // 2)) - state.get("ox", 0)) / state["scale"]
+        view_y = canvas.canvasy(max(1, canvas.winfo_height() // 2)) / state["scale"]
+        if not (0 <= view_x <= width and 0 <= view_y <= height):
+            view_x, view_y = width / 2, height / 2
+        x = int(round(min(max(0.0, view_x - box_w / 2), width - box_w)))
+        y = int(round(min(max(0.0, view_y - box_h / 2), height - box_h)))
+        job.entries.append(free_entry(job.name, n, text.strip(), [x, y, box_w, box_h], fid))
+        overrides[fid] = Override(
+            size=size, line_spacing=own_line_spacing, width=box_w, height=box_h
+        )
+        state["sel"] = fid
+        state["edit_id"] = None
+        render(keep_scroll=True)
+
+    def delete_text(_e: Any = None) -> None:
+        """Remove the selected free text (detected dialogue regions are never deleted)."""
+        sid = state["sel"]
+        entry = next((e for e in page().entries if e["id"] == sid), None)
+        if entry is None or entry.get("type") != "free":
+            return
+        page().entries.remove(entry)
+        overrides.pop(sid, None)
+        state["sel"] = None
+        state["edit_id"] = None
+        render(keep_scroll=True)
+
     def go(delta: int) -> None:
         new = state["page"] + delta
         if 0 <= new < len(pages):
@@ -930,6 +1069,8 @@ def review_layout_gui(
     root.bind("<bracketleft>", shortcut(lambda: change_line_spacing(-0.05)))
     root.bind("<bracketright>", shortcut(lambda: change_line_spacing(0.05)))
     root.bind("<b>", shortcut(toggle_boxes))
+    root.bind("<t>", shortcut(add_text))
+    root.bind("<Delete>", shortcut(delete_text))
     root.bind("<Left>", shortcut(lambda: go(-1)))
     root.bind("<Right>", shortcut(lambda: go(1)))
     canvas.bind("<ButtonPress-1>", lambda _e: canvas.focus_set(), add="+")
@@ -945,9 +1086,13 @@ def review_layout_gui(
     tk.Button(row1, text="Reset (R)", command=reset).pack(side="left", padx=(8, 2))
     row2 = tk.Frame(footer, bg="#222")
     row2.pack(fill="x", pady=2)
-    tk.Button(row2, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
-    tk.Button(row2, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
-    tk.Button(row2, text="Save (Ctrl+S)", command=finish).pack(side="right", padx=2)
+    tk.Button(row2, text="+ Add text (T)", command=add_text).pack(side="left", padx=2)
+    tk.Button(row2, text="Delete free text (Del)", command=delete_text).pack(side="left", padx=2)
+    row3 = tk.Frame(footer, bg="#222")
+    row3.pack(fill="x", pady=2)
+    tk.Button(row3, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
+    tk.Button(row3, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
+    tk.Button(row3, text="Save (Ctrl+S)", command=finish).pack(side="right", padx=2)
 
     render(keep_scroll=False)
     root.after(50, root.focus_force)
@@ -1056,7 +1201,8 @@ def main(argv: list[str] | None = None) -> int:
 
     source_dir = doc.get("source_dir")
     fill_missing_text_colors(doc, Path(source_dir) if source_dir else step4_dir.parent / "step2")
-    jobs = load_jobs(doc, cleaned_dir)
+    free_path = output_dir / FREE_TEXTS_FILE
+    jobs = load_jobs(doc, cleaned_dir, load_free_texts(free_path))
     total = sum(len(j.entries) for j in jobs)
     untranslated = sum(
         1 for p in doc.get("panels", []) for b in p.get("bubbles", [])
@@ -1079,6 +1225,8 @@ def main(argv: list[str] | None = None) -> int:
             save_translations(doc, step4_dir)
             print(f"Saved {len(edited)} edited translations to {translations} ({', '.join(edited)})")
     output_dir.mkdir(parents=True, exist_ok=True)
+    if args.review:
+        save_free_texts(free_path, jobs)
     save_overrides(overrides_path, overrides)
     save_style(style_path, style)
     font_path = style["font"]

@@ -14,9 +14,10 @@ Automated Chinese manhua / webtoon translation pipeline on **Windows**, designed
 | --- | --- | --- | --- |
 | **Step 1** | **Done** | Auto-scroll screen capture, static header/footer removal, vertical overlap trimming | `step1.py` / `src/seikou_translator/step1_capture.py` |
 | **Step 2** | **Done** | Vertical image stitching & panel splitting (`gutter` or `contour` mode) | `step2.py` / `src/seikou_translator/step2_panels.py` |
-| **Step 3** | **Done** | Panel picker (tkinter), RapidOCR Chinese OCR, bubble/box detection (flat bright region around text), bubble interior repaint, dialogue export (`dialogues.json` + `script.txt` + `debug/`) | `step3.py` / `src/seikou_translator/step3_clean.py` |
+| **Step 3** | **Done** | Panel picker (tkinter), RapidOCR Chinese OCR, bubble/box detection (flat bright region around text), bubble interior repaint, **freehand brush to paint extra areas to erase** (`manual_erase.json`), dialogue export (`dialogues.json` + `script.txt` + `debug/`) | `step3.py` / `src/seikou_translator/step3_clean.py` |
 | **Step 4** | **Done** | Rough translation (Gemini REST via `urllib`, chunked whole-chapter JSON prompt + glossary; Google Translate free fallback/alternative) + tkinter review/edit window | `step4.py` / `src/seikou_translator/step4_translate.py` |
-| **Step 5** | **Done** | Typesetting: Pillow text layout inside each bubble polygon (eroded mask, centred on the deepest point, largest size whose wrapped lines fit), tkinter adjust window (size/offset overrides), stitched `chapter.jpg` | `step5.py` / `src/seikou_translator/step5_typeset.py` |
+| **Step 5** | **Done** | Typesetting: Pillow text layout inside each bubble polygon (eroded mask, centred on the deepest point, largest size whose wrapped lines fit), tkinter adjust window (size/offset overrides), **free text insertion with the current font/size/line-height** (`free_texts.json`), stitched `chapter.jpg` | `step5.py` / `src/seikou_translator/step5_typeset.py` |
+| **Step 6** | **Done** | Manual horizontal cut lines on the long stitched chapter (tkinter window: click add / drag move / right-click delete, auto-split helper), writes `chapter_NN.jpg` parts + `cuts.json` | `step6.py` / `src/seikou_translator/step6_split.py` |
 
 ---
 
@@ -95,7 +96,7 @@ Panels are saved as `panel_001.png`, `panel_002.png`, ... (plus optional `stitch
 }
 ```
 #### Step 3 Output (`result/<chap>/step3/`)
-`selection.json` (`keep`/`drop` lists), `review.json` (`{bubble_id: erase_bool}` from the `--review` window), cleaned `panel_XXX.png`, `script.txt`, `debug/*.jpg`, and `dialogues.json`:
+`selection.json` (`keep`/`drop` lists), `review.json` (`{bubble_id: erase_bool}` from the `--review` window), `manual_erase.json` (`{panel_filename: [{width, points}]}` freehand strokes painted with the brush), cleaned `panel_XXX.png`, `script.txt`, `debug/*.jpg`, and `dialogues.json`:
 ```json
 {
   "source_dir": "result/chap407/step2",
@@ -120,7 +121,10 @@ Panels are saved as `panel_001.png`, `panel_002.png`, ... (plus optional `stitch
 Only bubbles with `erased: true` are translated/reviewed. `translations.json` = Step 3 `dialogues.json` plus per-bubble `translation`, `engine` (`gemini:<model>` / `google`), `reviewed` (true after the user saved it in the review window). Re-runs keep existing translations whose `id` + `text` match (`--retranslate` to redo). `script.txt` lists source + translation. Config: `GEMINI_API_KEY` / `GEMINI_MODEL` via env or `.env` (gitignored), glossary `assets/glossary.txt`.
 
 #### Step 5 Output (`result/<chap>/step5/`)
-Typeset `panel_XXX.png`, `chapter.jpg` (or `chapter_NN.jpg` chunks of 60000 px), `layout.json` (`font`, per panel `texts[]` with `id`, `size`, `box`, `lines`, `overflow`), `overrides.json` (`{id: {size?, dx, dy, line_spacing?}}` from the adjust window), `style.json` (`{"font": path, "line_spacing": 1.18, "panel_fonts": {panel_filename: path}}`; global font chosen in the window's font box, which lists installed Windows/user fonts that pass a Vietnamese-glyph check). Font priority: `--font` > `style.json` > first file in `assets/fonts/` > `C:/Windows/Fonts/seguisb.ttf`.
+Typeset `panel_XXX.png`, `chapter.jpg` (or `chapter_NN.jpg` chunks of 60000 px), `layout.json` (`font`, per panel `texts[]` with `id`, `size`, `box`, `lines`, `overflow`), `overrides.json` (`{id: {size?, dx, dy, line_spacing?, width?, height?}}` from the adjust window), `free_texts.json` (`{panel_filename: [{id, text, bbox}]}` for user-inserted free text), `style.json` (`{"font": path, "line_spacing": 1.18, "panel_fonts": {panel_filename: path}}`; global font chosen in the window's font box, which lists installed Windows/user fonts that pass a Vietnamese-glyph check). Font priority: `--font` > `style.json` > first file in `assets/fonts/` > `C:/Windows/Fonts/seguisb.ttf`.
+
+#### Step 6 Output (`result/<chap>/step6/`)
+`chapter.jpg` (no cuts) or `chapter_01.jpg`, `chapter_02.jpg`, ... parts, plus `cuts.json` (`{"height": px, "cuts": [rows], "parts": n}`). Cuts are cropped from the Step 5 stitched chapter in memory; `run.bat` always passes `--review` so the cut rows can be placed by hand.
 
 > **Note for Step 3+:** Sample real-world data (gitignored, local only) lives under `result/<chap>/` (produced by `run.bat`). Use a chapter's `result/<chap>/step2/` (panels with speech bubbles, narration boxes, vertical/horizontal Chinese text, SFX) as a real test fixture when developing Step 3, and write Step 3 output to `result/<chap>/step3/`.
 
@@ -129,6 +133,7 @@ Typeset `panel_XXX.png`, `chapter.jpg` (or `chapter_NN.jpg` chunks of 60000 px),
 ## 4. User Preferences & Practical Notes
 
 - **Language:** The user communicates in **Vietnamese** — respond concisely in Vietnamese.
+- **run.bat elevation:** at startup it prompts "Press F5 to run as Administrator / any other key = normal"; F5 relaunches itself through `Start-Process -Verb RunAs` (needed for Androws, which runs elevated).
 - **Step 1 Defaults & Region:**
   - Default `--scroll-amount` is `1200` (recently doubled from `600` per user request).
   - User's tested capture region excluding the 41px Tencent Comic window header is `--region 1342 43 1012 1347`.

@@ -3,9 +3,32 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 title Seikou Translator - Pipeline
 
+rem ---------------------------------------------------------------------- admin
+rem Press F5 at startup to relaunch this script as Administrator (needed when
+rem the reader app, e.g. Androws, itself runs as Administrator).
+set "IS_ADMIN="
+for /f %%A in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)" 2^>nul') do set "IS_ADMIN=%%A"
+if /i "%IS_ADMIN%"=="True" goto :elevation_done
+echo.
+echo   Press F5 to run as Administrator (required for apps like Androws)
+echo   Any other key continues normally.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $k = [Console]::ReadKey($true); if ($k.Key -eq 'F5') { exit 0 } } catch {}; exit 1"
+if errorlevel 1 goto :elevation_done
+set "SELF=%~f0"
+set "SEIKOU_ARGS=%*"
+echo Relaunching with Administrator rights...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = @{ FilePath = $env:SELF; Verb = 'RunAs'; WorkingDirectory = (Split-Path -Parent $env:SELF) }; if ($env:SEIKOU_ARGS) { $p['ArgumentList'] = $env:SEIKOU_ARGS }; try { Start-Process @p -ErrorAction Stop } catch { Write-Host $_.Exception.Message; exit 1 }"
+if errorlevel 1 (
+    echo [ERROR] Administrator launch was cancelled or failed - continuing without it.
+    pause
+    goto :elevation_done
+)
+exit /b
+:elevation_done
+
 rem Extra arguments (e.g. run.bat --interval 1.0) are passed to Step 1.
 set "STEP1_ARGS=%*"
-set "LAST_STEP=5"
+set "LAST_STEP=6"
 
 set "PY=.venv\Scripts\python.exe"
 if not exist "%PY%" (
@@ -20,9 +43,10 @@ echo   SEIKOU TRANSLATOR - PIPELINE
 echo ============================================
 echo   Step 1 : capture (auto-scroll screenshots)
 echo   Step 2 : stitch ^& split panels
-echo   Step 3 : pick panels, OCR, confirm ^& erase text in bubbles
+echo   Step 3 : pick panels, OCR, confirm ^& erase text in bubbles (brush extra areas)
 echo   Step 4 : rough translation (Gemini / Google free) + review
-echo   Step 5 : typeset translations into the images + adjust
+echo   Step 5 : typeset translations into the images + adjust (add free text)
+echo   Step 6 : split the very long chapter at chosen cut lines
 echo ============================================
 echo.
 
@@ -69,7 +93,7 @@ if not exist "result\%CHAP%\*" (
     goto :ask_existing
 )
 echo.
-choice /c 12345 /m "Start from step"
+choice /c 123456 /m "Start from step"
 set "FROM=%errorlevel%"
 
 rem ---------------------------------------------------------------- to-step
@@ -78,10 +102,11 @@ if "%FROM%"=="%LAST_STEP%" (
     set "TO=%LAST_STEP%"
     goto :check
 )
-if "%FROM%"=="1" choice /c 12345 /m "Run until step"
-if "%FROM%"=="2" choice /c 2345 /m "Run until step"
-if "%FROM%"=="3" choice /c 345 /m "Run until step"
-if "%FROM%"=="4" choice /c 45 /m "Run until step"
+if "%FROM%"=="1" choice /c 123456 /m "Run until step"
+if "%FROM%"=="2" choice /c 23456 /m "Run until step"
+if "%FROM%"=="3" choice /c 3456 /m "Run until step"
+if "%FROM%"=="4" choice /c 456 /m "Run until step"
+if "%FROM%"=="5" choice /c 56 /m "Run until step"
 set /a "TO=FROM + %errorlevel% - 1"
 
 rem ---------------------------------------------------------------- paths & checks
@@ -92,6 +117,7 @@ set "OUT_DIR=%CHAP_DIR%\step2"
 set "CLEAN_DIR=%CHAP_DIR%\step3"
 set "TRANS_DIR=%CHAP_DIR%\step4"
 set "FINAL_DIR=%CHAP_DIR%\step5"
+set "SPLIT_DIR=%CHAP_DIR%\step6"
 
 if %FROM% GEQ 2 if not exist "%RAW_DIR%\capture.json" (
     echo [ERROR] "%RAW_DIR%" has no Step 1 result - start from step 1.
@@ -109,6 +135,10 @@ if %FROM% GEQ 5 if not exist "%TRANS_DIR%\translations.json" (
     echo [ERROR] "%TRANS_DIR%" has no Step 4 result - start from step 4.
     goto :end
 )
+if %FROM% GEQ 6 if not exist "%FINAL_DIR%\chapter*.jpg" (
+    echo [ERROR] "%FINAL_DIR%" has no stitched chapter - start from step 5.
+    goto :end
+)
 
 echo.
 echo Chapter : %CHAP_DIR%
@@ -119,14 +149,16 @@ if %FROM% LEQ 1 call :step1 || goto :failed
 if %FROM% LEQ 2 if %TO% GEQ 2 call :step2 || goto :failed
 if %FROM% LEQ 3 if %TO% GEQ 3 call :step3 || goto :failed
 if %FROM% LEQ 4 if %TO% GEQ 4 call :step4 || goto :failed
-if %TO% GEQ 5 call :step5 || goto :failed
+if %FROM% LEQ 5 if %TO% GEQ 5 call :step5 || goto :failed
+if %FROM% LEQ 6 if %TO% GEQ 6 call :step6 || goto :failed
 
 echo.
 echo ============================================
 echo   DONE! Results are in: %CHAP_DIR%
 if %TO% EQU 3 echo   Dialogue script: %CLEAN_DIR%\script.txt
 if %TO% EQU 4 echo   Translation script: %TRANS_DIR%\script.txt
-if %TO% GEQ 5 echo   Final chapter: %FINAL_DIR%\chapter.jpg
+if %TO% EQU 5 echo   Final chapter: %FINAL_DIR%\chapter.jpg
+if %TO% GEQ 6 echo   Split chapter parts: %SPLIT_DIR%
 echo ============================================
 goto :end
 
@@ -135,7 +167,7 @@ rem ---------------------------------------------------------------- steps
 echo [Step 1] Screenshots -^> %RAW_DIR%
 echo Open the chapter in your browser/app and scroll to the TOP of the chapter.
 echo After pressing any key the screen dims: hover a window and CLICK to take it (mouse wheel = inner/outer area), or DRAG to select the comic area by hand.
-echo If the reader app runs as administrator (e.g. Androws), run.bat must be started with 'Run as administrator' too.
+echo If the reader app runs as administrator (e.g. Androws), start run.bat with Administrator rights (press F5 at the first screen).
 echo (Right-click to reset, Esc to cancel. While capturing: press Esc or move the mouse to the top-left corner to stop.)
 set "MARKER_ARG="
 if exist "assets\end_marker.png" set "MARKER_ARG=--end-marker assets\end_marker.png"
@@ -155,7 +187,9 @@ exit /b %errorlevel%
 :step3
 echo.
 echo [Step 3] 1) Tick the panels to erase text from (green tick = selected), then press Enter.
-echo          2) Confirm the text regions to erase (click to toggle, Space = preview), then press Enter.
+echo          2) Confirm the text regions to erase (click to toggle, Space = preview).
+echo             Press B to paint extra areas to erase, E to remove strokes, Ctrl+Z to undo.
+echo             Then press Enter.
 "%PY%" step3.py "%OUT_DIR%" -o "%CLEAN_DIR%" --select --review
 exit /b %errorlevel%
 
@@ -170,8 +204,17 @@ exit /b %errorlevel%
 :step5
 echo.
 echo [Step 5] Typesetting -^> %FINAL_DIR%
-echo Adjust text in the window: click = select, drag = move, +/- = font size, Left/Right = panel, Ctrl+S = save.
+echo Adjust text: click = select, drag = move, +/- = font size, T = add free text, Del = delete it.
+echo Left/Right = panel, Ctrl+S = save.
 "%PY%" step5.py "%TRANS_DIR%" -o "%FINAL_DIR%" --review
+exit /b %errorlevel%
+
+:step6
+echo.
+echo [Step 6] Split the long chapter -^> %SPLIT_DIR%
+echo Click the image to place cut lines, drag a line to move it, right-click a line to remove it.
+echo Press Enter to save (no cuts = keep the chapter as one image).
+"%PY%" step6.py "%FINAL_DIR%" -o "%SPLIT_DIR%" --review
 exit /b %errorlevel%
 
 :failed

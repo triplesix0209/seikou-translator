@@ -3,9 +3,10 @@
 Pipeline dịch manhua/webtoon từng bước. Hiện tại đã triển khai:
 - **Bước 1:** Tự động cuộn màn hình, chụp ảnh vùng đọc truyện và cắt bỏ phần ảnh chồng lấn (*overlap*).
 - **Bước 2:** Ghép dọc các ảnh và tách thành từng panel riêng lẻ.
-- **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch.
+- **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch. Có thể **tô thêm** các vùng cần xóa bằng chuột.
 - **Bước 4:** Dịch sơ sang tiếng Việt (Gemini API hoặc Google Translate free), rồi mở cửa sổ để kiểm tra/sửa bản dịch.
-- **Bước 5:** Ghép bản dịch vào ảnh đã xóa chữ (tự canh cỡ chữ theo bóng thoại), cửa sổ chỉnh cỡ/vị trí, xuất cả chap thành một ảnh dài.
+- **Bước 5:** Ghép bản dịch vào ảnh đã xóa chữ (tự canh cỡ chữ theo bóng thoại), cửa sổ chỉnh cỡ/vị trí, **chèn thêm chữ tự do**, xuất cả chap thành một ảnh dài.
+- **Bước 6:** Chọn các **điểm cắt ngang** ảnh chap quá dài và xuất thành nhiều phần (`chapter_01.jpg`, `chapter_02.jpg`, ...).
 
 ## Cài đặt môi trường
 
@@ -16,7 +17,7 @@ python -m venv .venv
 
 ## Chạy nhanh toàn bộ pipeline (khuyên dùng)
 
-Nhấp đúp `run.bat`, chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–5). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa. Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
+Nhấp đúp `run.bat`. Khi màn hình đầu hiện ra, **bấm F5 để chạy với quyền Administrator** (cần cho app như Androws) hoặc bấm phím bất kỳ để chạy bình thường. Sau đó chọn **N** (chap mới) hoặc **E** (chap đã có), rồi chọn chạy **từ bước nào đến bước nào** (1–6). Chap mới luôn bắt đầu từ Bước 1: nhập tên thư mục chap (vd `chap01`), sau đó **kéo chuột** để chọn khung truyện. Bước 3 mở 2 cửa sổ: tick các panel cần xóa chữ (bỏ qua quảng cáo/credit) và xác nhận các vùng chữ sẽ xóa (có thể tô thêm vùng cần xóa). Mọi kết quả nằm trong `result/<tên>/`: `step1/` (ảnh chụp đã cắt chồng lấn), `step2/` (panel), `step3/` (panel đã xóa chữ + câu thoại), `step5/` (panel đã ghép chữ + `chapter.jpg`), `step6/` (các phần ảnh đã cắt). Có thể truyền thêm tùy chọn của Bước 1, ví dụ: `run.bat --interval 1.0`.
 
 ## Chạy Bước 1 (Tự cuộn & Chụp ảnh)
 
@@ -37,7 +38,7 @@ Mở chương truyện trên trình duyệt hoặc ứng dụng Windows, sau đ�
 - Ảnh được ghi ra đĩa ngay trong lúc chụp. Nhấn `Esc` (ở bất kỳ cửa sổ nào) để dừng chụp ngay; phần đã chụp vẫn được lưu.
 - `--select-mode drag|cursor` (mặc định `drag`): `drag` = rê chuột lên cửa sổ để tự nhận vùng (giống ShareX: click để chọn, lăn chuột để đổi giữa vùng trong/ngoài, ví dụ chỉ vùng nội dung hay cả cửa sổ), hoặc kéo chuột vẽ khung bằng tay (chuột phải để chọn lại, Esc để hủy); `cursor` = cách cũ, đưa chuột tới 2 góc rồi nhấn Enter.
 - `--scroll-method wheel|pagedown|down|drag` (mặc định `wheel`): Cách cuộn trang. `drag` = click rồi kéo lên như vuốt điện thoại (dùng cho app Android như Androws/腾讯动漫, vốn bỏ qua lăn chuột và phím). Với `wheel`, nếu trang không nhúc nhích thì tự chuyển sang `drag`.
-- **Androws chạy với quyền Administrator**: Windows chặn thao tác cuộn từ chương trình chạy quyền thường, nên phải chạy `run.bat` bằng chuột phải > *Run as administrator*. Step 1 tự phát hiện trường hợp này và dừng kèm thông báo.
+- **Androws chạy với quyền Administrator**: Windows chặn thao tác cuộn từ chương trình chạy quyền thường, nên phải chạy `run.bat` với quyền Administrator. Cách nhanh nhất: mở `run.bat` rồi **bấm F5** ở màn hình đầu (hoặc chuột phải > *Run as administrator*). Step 1 tự phát hiện trường hợp này và dừng kèm thông báo.
 - `--scroll-amount 1200`: Độ lớn mỗi lần cuộn chuột (hoặc số lần nhấn phím nếu dùng `down`).
 - `--interval 0.15`: Thời gian chờ tối thiểu sau mỗi lần cuộn (sau đó tự chờ tới khi màn hình đứng yên).
 - `--delay 3.0`: Thời gian đếm ngược (giây) trước khi bắt đầu chụp.
@@ -78,6 +79,7 @@ Kết quả đầu ra của Bước 2 gồm các file `panel_001.png`, `panel_00
 
 - `--select`: Mở cửa sổ chọn panel sẽ xóa chữ. Bấm vào ảnh để tick/bỏ tick (**tick xanh = panel được xử lý**, panel không tick bị bỏ qua), `Shift`+bấm để áp dụng cho cả đoạn, `Enter` để tiếp tục. Lựa chọn lưu ở `step3/selection.json` và được dùng lại ở lần chạy sau (kể cả khi không có `--select`).
 - `--review`: Mở cửa sổ xác nhận vùng chữ sẽ xóa, từng panel một. Bấm vào vùng (hoặc ô tick bên phải) để đổi xóa/giữ: đỏ = sẽ xóa, xám nét đứt = giữ nguyên. `←/→` chuyển panel, `Space` xem trước kết quả, `Enter` hoàn tất, `Esc` hủy (không ghi gì). Lựa chọn lưu ở `step3/review.json` và dùng lại ở lần chạy sau.
+- **Tô thêm vùng cần xóa:** nhấn `B` (hoặc nút **Brush**) rồi kéo chuột để tô các chỗ OCR bỏ sót / chữ nằm ngoài bóng thoại; nét tô được inpaint khi xóa. `[`/`]` (hoặc nút **Brush -/+**) đổi độ lớn cọ, `E` để tẩy nét tô (bấm/kéo lên nét), `V` quay lại chế độ chọn vùng, `Ctrl+Z` hoàn tác nét vừa tô, nút **Clear strokes** xóa hết nét của panel. Nét tô lưu ở `step3/manual_erase.json` và tự áp dụng ở các lần chạy sau (kể cả khi không mở `--review`). Nếu tô xóa chữ mà OCR bỏ sót, có thể chèn bản dịch tay ở Bước 5.
 - Mặc định: bóng thoại và khung dẫn truyện được đánh dấu xóa; SFX/chữ vẽ trên tranh để giữ. Nếu bật xóa cho SFX thì dùng inpaint OpenCV (chất lượng trung bình).
 - `--clean-sfx`: Đánh dấu xóa sẵn cả SFX/chữ trên tranh.
 - OCR dùng RapidOCR (mô hình PaddleOCR tiếng Trung, chạy offline trên CPU).
@@ -87,6 +89,7 @@ Kết quả trong `result/<chap>/step3/`:
 - `dialogues.json`: mỗi vùng chữ có `id` (vd `p003_b01`), `type` (`bubble`, `box`, `sfx`, `text`), `text`, `translation` (để trống cho bước dịch), `bbox`/`polygon` của bóng, `text_bbox`, `fill_color`, `vertical`, `erased` (đã xóa hay giữ) và từng dòng OCR kèm độ tin cậy.
 - `script.txt`: kịch bản dạng `[p003_b01] (bubble) 宋爵爷，...` để đọc/dịch nhanh.
 - `debug/panel_XXX.jpg`: ảnh gốc có khoanh vùng + id từng bóng để kiểm tra (xanh lá = bóng thoại, cam = khung, đỏ = SFX, vàng = chữ trên tranh).
+- `manual_erase.json`: các nét tô thêm cần xóa (tọa độ + độ lớn cọ), dùng lại ở lần chạy sau.
 
 ## Chạy Bước 4 riêng (Dịch sơ & Kiểm tra)
 
@@ -120,9 +123,20 @@ Kết quả trong `result/<chap>/step4/`:
 - Font: đổi ngay trong cửa sổ `--review` (ô **Font** ở góc phải: gõ để lọc, chọn trong danh sách font đã cài trên máy có đủ dấu tiếng Việt, hoặc **Browse...** để chọn file `.ttf/.otf`). **Apply to**: `All panels` = font chung (mặc định), `This panel only` = font riêng cho panel đang xem; nút **Use global font** bỏ font riêng. Font chung, font riêng từng panel và line height lưu ở `step5/style.json` và dùng lại lần sau.
 - Line height: ô **Line height (all texts)** chỉnh cho mọi khung chữ (mặc định 1.18 × cỡ chữ); chọn một khung chữ rồi bấm `[` / `]` (hoặc nút `LH-`/`LH+`) để chỉnh riêng khung đó. Mặc định lần đầu: font đầu tiên trong `assets/fonts/`, nếu không có thì Segoe UI Semibold. Dòng lệnh: `--font đường_dẫn.ttf`.
 - `--review`: Cửa sổ chỉnh chữ: bấm chọn khối chữ, kéo để dời, kéo các ô vuông vàng ở góc/cạnh khung để đổi kích thước hộp chữ (chữ tự xuống dòng và tự chọn cỡ cho vừa hộp; `R` để về tự động), `+`/`-` (hoặc `Ctrl`+lăn chuột) đổi cỡ, `[`/`]` đổi line height, `R` về tự động, `B` ẩn/hiện khung, sửa bản dịch của khối đang chọn ngay trong ô *Translation* bên phải (ảnh cập nhật khi ngừng gõ, `Esc` để thoát ô gõ; khi lưu, bản sửa được ghi lại vào `step4/translations.json` và `script.txt`), `←/→` chuyển panel, `Ctrl+S` lưu, `Esc` hủy. Khung đỏ = chữ không vừa bóng. Màu chữ lấy theo màu chữ gốc trong bóng thoại (ví dụ chữ hồng trên bóng đen); nếu màu gốc khó đọc trên nền bóng thì dùng đen/trắng. Chỉnh sửa lưu ở `step5/overrides.json` và dùng lại lần sau.
+- **Chèn chữ tự do:** nhấn `T` (hoặc nút **+ Add text**) để thêm một khối chữ mới tại vị trí đang xem; chữ mới dùng đúng font, cỡ chữ và line-height đang áp dụng (lấy theo khối đang chọn, nếu chưa chọn thì theo panel). Sau đó có thể kéo/nới khung, đổi cỡ/line-height và sửa nội dung trong ô *Translation* như các khối khác. `Del` (hoặc nút **Delete free text**) xóa khối chữ tự do đang chọn. Nội dung + vị trí lưu ở `step5/free_texts.json`, không ghi vào `step4/translations.json`.
 - `--no-stitch`: không xuất ảnh ghép cả chap.
 
-Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ dịch), `chapter.jpg` (cả chap ghép dọc; chap rất dài sẽ chia thành `chapter_01.jpg`, `chapter_02.jpg`, ...), `layout.json` (cỡ chữ, vị trí, các dòng, cờ `overflow` cho từng vùng).
+Kết quả trong `result/<chap>/step5/`: `panel_XXX.png` (panel đã có chữ dịch), `chapter.jpg` (cả chap ghép dọc; chap rất dài sẽ chia thành `chapter_01.jpg`, `chapter_02.jpg`, ...), `layout.json` (cỡ chữ, vị trí, các dòng, cờ `overflow` cho từng vùng), `free_texts.json` (các khối chữ tự do).
+
+## Chạy Bước 6 riêng (Cắt ảnh chap quá dài)
+
+```powershell
+.venv\Scripts\python.exe step6.py result/chap01/step5 --review
+```
+
+- Mở ảnh chap đã ghép (từ `step5/chapter.jpg` hoặc các `chapter_*.jpg`) và cho phép chọn các đường cắt ngang: **bấm** vào ảnh để thêm đường cắt, **kéo** đường cắt để dời, **chuột phải** lên đường cắt để xóa, `Ctrl+Z` hoàn tác, `Enter` lưu, `Esc` hủy.
+- Nút **Auto split** cắt đều theo số px nhập bên cạnh (mặc định 20000 px). Có thể chạy không cần cửa sổ: `--cuts 12000,26000` hoặc `--split-every 20000`.
+- Không có đường cắt nào = giữ nguyên chap thành một ảnh duy nhất. Kết quả trong `result/<chap>/step6/`: `chapter.jpg` hoặc `chapter_01.jpg`, `chapter_02.jpg`, ... và `cuts.json` (các đường cắt đã chọn, dùng lại cho lần chạy sau).
 
 ## Chạy test
 

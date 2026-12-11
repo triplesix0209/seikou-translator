@@ -277,3 +277,81 @@ def test_manual_text_box_size_controls_wrapping_and_font(tmp_path: Path) -> None
     save_overrides(path, {"a": Override(width=150, height=90, dx=4)})
     loaded = load_overrides(path)["a"]
     assert (loaded.width, loaded.height, loaded.dx) == (150, 90, 4)
+
+
+def test_free_text_roundtrip_and_rendering(tmp_path: Path) -> None:
+    """Free text added in Step 5 keeps its content, font size and box across runs."""
+    from seikou_translator.step5_typeset import (
+        FREE_TEXTS_FILE,
+        free_entry,
+        load_free_texts,
+        region_mask,
+        save_free_texts,
+    )
+
+    # load/save round trip
+    path = tmp_path / "free_texts.json"
+    entries = [free_entry("panel_001.png", 1, "Ghi chú", [120, 90, 220, 80], "free_panel_001_01")]
+    save_free_texts(path, [type("Job", (), {"name": "panel_001.png", "entries": entries})()])
+    loaded = load_free_texts(path)
+    assert loaded["panel_001.png"][0]["translation"] == "Ghi chú"
+    assert loaded["panel_001.png"][0]["bbox"] == [120, 90, 220, 80]
+    mask = region_mask(loaded["panel_001.png"][0], (500, 600))
+    assert mask[100, 130] and mask[160, 330] and not mask[400, 500]
+
+    img, bubble = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    Image.fromarray(img).save(chap / "step3" / "panel_001.png")
+    doc = {"panels": [{"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [bubble]}]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    (chap / "step5").mkdir()
+    (chap / "step5" / FREE_TEXTS_FILE).write_text(
+        json.dumps({"panel_001.png": [{"id": "free_panel_001_01", "text": "Ghi chú", "bbox": [40, 380, 220, 80]}]}),
+        encoding="utf-8",
+    )
+    (chap / "step5" / "overrides.json").write_text(
+        json.dumps({"free_panel_001_01": {"dx": 0, "dy": 0, "size": 18, "width": 220, "height": 80}}),
+        encoding="utf-8",
+    )
+    before = (chap / "step4" / "translations.json").read_text(encoding="utf-8")
+
+    assert main([str(chap / "step4"), "--font", FONT]) == 0
+    out = np.asarray(Image.open(chap / "step5" / "panel_001.png").convert("RGB"))
+    assert np.any(out[380:460, 40:260] != img[380:460, 40:260])  # the free text was drawn
+    report = json.loads((chap / "step5" / "layout.json").read_text(encoding="utf-8"))
+    assert "free_panel_001_01" in [t["id"] for t in report["panels"][0]["texts"]]
+    assert (chap / "step4" / "translations.json").read_text(encoding="utf-8") == before
+
+    # A second run without --review still renders the free text.
+    assert main([str(chap / "step4")]) == 0
+    again = np.asarray(Image.open(chap / "step5" / "panel_001.png").convert("RGB"))
+    assert np.any(again[380:460, 40:260] != img[380:460, 40:260])
+
+
+def test_review_can_add_and_save_free_text(tmp_path: Path, monkeypatch) -> None:
+    import seikou_translator.step5_typeset as step5
+
+    img, entry = _bubble_panel()
+    chap = tmp_path / "chap"
+    (chap / "step3").mkdir(parents=True)
+    (chap / "step4").mkdir()
+    Image.fromarray(img).save(chap / "step3" / "panel_001.png")
+    doc = {"panels": [{"filename": "panel_001.png", "source": "panel_001.png", "bubbles": [entry]}]}
+    (chap / "step4" / "translations.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    def fake_review(jobs, style, overrides, **_kw):
+        free = step5.free_entry("panel_001.png", 1, "Chữ chèn thêm", [30, 380, 240, 90], "free_panel_001_01")
+        jobs[0].entries.append(free)
+        overrides[free["id"]] = step5.Override(size=22, line_spacing=1.3, width=240, height=90)
+        return True
+
+    monkeypatch.setattr(step5, "review_layout_gui", fake_review)
+    assert main([str(chap / "step4"), "--font", FONT, "--review"]) == 0
+
+    saved = step5.load_free_texts(chap / "step5" / step5.FREE_TEXTS_FILE)
+    assert saved["panel_001.png"][0]["translation"] == "Chữ chèn thêm"
+    assert saved["panel_001.png"][0]["bbox"] == [30, 380, 240, 90]
+    out = np.asarray(Image.open(chap / "step5" / "panel_001.png").convert("RGB"))
+    assert np.any(out[380:470, 30:270] != img[380:470, 30:270])

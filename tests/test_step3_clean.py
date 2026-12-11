@@ -249,3 +249,38 @@ def test_second_ocr_pass_finds_short_text_missed_on_the_full_panel() -> None:
     assert [(t.text, t.rect) for t in extra] == [("哦？", (270, 230, 330, 270))]
     bubbles = detect_bubbles(img, lines + extra)
     assert [(b.kind, b.text) for b in bubbles] == [("bubble", "哦？")]
+
+
+def test_manual_brush_strokes_are_saved_and_erased(tmp_path: Path) -> None:
+    """The user can paint extra areas to erase; strokes persist in manual_erase.json."""
+    from seikou_translator.step3_clean import MANUAL_FILE, clean_panel, load_manual, manual_mask, save_manual
+
+    rng = np.random.default_rng(11)
+    img = rng.integers(20, 120, size=(300, 400, 3), dtype=np.uint8)
+    strokes = [{"width": 16, "points": [[40, 60], [120, 60], [150, 90]]}]
+
+    mask = manual_mask(strokes, img.shape[:2])
+    assert mask[60, 60] and mask[90, 150] and not mask[200, 300]
+
+    out = clean_panel(img, [], strokes)
+    assert not np.array_equal(out[54:67, 35:125], img[54:67, 35:125])  # painted text is gone
+    assert np.array_equal(out[200:260, 250:350], img[200:260, 250:350])  # the rest is untouched
+
+    # Persist and reload the strokes.
+    panels_dir = tmp_path / "step2"
+    panels_dir.mkdir()
+    Image.fromarray(img).save(panels_dir / "panel_001.png")
+    out_dir = tmp_path / "step3"
+    out_dir.mkdir()
+    from seikou_translator.step3_clean import PanelResult
+
+    save_manual(out_dir / MANUAL_FILE, [PanelResult("panel_001.png", img, [], strokes)])
+    assert load_manual(out_dir / MANUAL_FILE) == {"panel_001.png": strokes}
+
+    # A Step 3 run without review still applies the saved strokes.
+    manifest = process_panels(panels_dir, out_dir, ocr_fn=lambda _img: [], log_fn=None)
+    assert manifest is not None
+    cleaned = np.asarray(Image.open(out_dir / "panel_001.png").convert("RGB"))
+    assert not np.array_equal(cleaned[54:67, 35:125], img[54:67, 35:125])
+    assert np.array_equal(cleaned[200:260, 250:350], img[200:260, 250:350])
+    assert load_manual(out_dir / MANUAL_FILE) == {"panel_001.png": strokes}

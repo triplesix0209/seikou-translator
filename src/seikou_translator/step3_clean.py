@@ -18,6 +18,7 @@ from seikou_translator.ui import bind_recenter, place_centered
 
 SELECTION_FILE = "selection.json"
 REVIEW_FILE = "review.json"
+MANUAL_FILE = "manual_erase.json"
 
 
 # --------------------------------------------------------------------------- #
@@ -705,11 +706,59 @@ def lettering_zone(lines: list[TextLine], shape: tuple[int, int], pad_ratio: flo
     return cv2.dilate(zone, np.ones((2 * pad + 1, 2 * pad + 1), np.uint8)).astype(bool)
 
 
-def clean_panel(image_rgb: np.ndarray, bubbles: list[Bubble]) -> np.ndarray:
+def manual_mask(strokes: list[dict[str, Any]], shape: tuple[int, int]) -> np.ndarray:
+    """Rasterize freehand erase strokes ({"points": [[x, y], ...], "width": px}) into a mask."""
+    mask = np.zeros(shape[:2], dtype=np.uint8)
+    for stroke in strokes or []:
+        points = np.asarray(stroke.get("points") or [], dtype=np.int32)
+        if points.size == 0:
+            continue
+        radius = max(1, int(round(float(stroke.get("width", 18)))) // 2)
+        if len(points) == 1:
+            cv2.circle(mask, (int(points[0][0]), int(points[0][1])), radius, 255, -1)
+            continue
+        cv2.polylines(mask, [points.reshape(-1, 1, 2)], False, 255, 2 * radius, lineType=cv2.LINE_AA)
+        for x, y in (points[0], points[-1]):  # round caps, like a brush
+            cv2.circle(mask, (int(x), int(y)), radius, 255, -1)
+    return mask
+
+
+def load_manual(path: Path) -> dict[str, list[dict[str, Any]]]:
+    """Load the brush strokes painted by the user (panel filename -> strokes)."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    manual: dict[str, list[dict[str, Any]]] = {}
+    for name, strokes in (data or {}).items():
+        cleaned = []
+        for stroke in strokes or []:
+            points = [[int(x), int(y)] for x, y in (stroke.get("points") or [])]
+            if points:
+                cleaned.append({"width": max(1, int(stroke.get("width", 18))), "points": points})
+        if cleaned:
+            manual[str(name)] = cleaned
+    return manual
+
+
+def save_manual(path: Path, results: list[PanelResult]) -> None:
+    data = {r.name: r.manual for r in results if r.manual}
+    if data or path.exists():
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def clean_panel(
+    image_rgb: np.ndarray,
+    bubbles: list[Bubble],
+    manual: list[dict[str, Any]] | None = None,
+) -> np.ndarray:
     """Erase the regions marked ``erase``: repaint the lettering in bubbles/boxes, inpaint text on art.
 
     Only the area around the text lines is repainted with the bubble color, so drawings
     inside a bubble (a chibi face, a glow the bubble merges with) are left untouched.
+    Extra freehand strokes (``manual``) are inpainted too.
     """
     out = image_rgb.copy()
     inpaint_mask = np.zeros(out.shape[:2], dtype=np.uint8)
@@ -720,6 +769,8 @@ def clean_panel(image_rgb: np.ndarray, bubbles: list[Bubble]) -> np.ndarray:
             out[bubble.mask & lettering_zone(bubble.lines, out.shape[:2])] = bubble.fill_color
         elif bubble.polygon:
             cv2.fillPoly(inpaint_mask, [np.asarray(bubble.polygon, dtype=np.int32)], 255)
+    if manual:
+        inpaint_mask = np.maximum(inpaint_mask, manual_mask(manual, out.shape[:2]))
     if inpaint_mask.any():
         inpaint_mask = cv2.dilate(inpaint_mask, np.ones((7, 7), np.uint8))
         bgr = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
@@ -756,6 +807,7 @@ class PanelResult:
     name: str
     image: np.ndarray
     bubbles: list[Bubble]
+    manual: list[dict[str, Any]] = field(default_factory=list)
 
 
 def load_decisions(path: Path) -> dict[str, bool]:
@@ -773,24 +825,30 @@ def save_decisions(path: Path, results: list[PanelResult]) -> None:
 def review_regions_gui(results: list[PanelResult], max_display_width: int = 760) -> bool:
     """Step through panels; click a region (or its checkbox) to toggle erase/keep.
 
-    Red = will be erased, grey dashed = kept. Returns False if the user cancelled.
+    Red = will be erased, grey dashed = kept. The brush mode (B) paints extra areas to
+    erase (a freehand stroke saved in ``manual_erase.json``), erase mode (E) removes
+    strokes, select mode (V) toggles the detected regions. Returns False if cancelled.
     """
+    import math
     import tkinter as tk
     from PIL import ImageTk
 
-    pages = [r for r in results if r.bubbles]
+    pages = list(results)
     if not pages:
         return True
 
     root = tk.Tk()
     root.configure(bg="#222")
     root.geometry("1280x900")
-    state: dict[str, Any] = {"page": 0, "preview": False, "photo": None, "ok": False}
+    state: dict[str, Any] = {
+        "page": 0, "preview": False, "photo": None, "ok": False, "scale": 1.0,
+        "mode": "select", "brush": 18, "stroke": None, "erasing": False, "history": [],
+    }
 
     tk.Label(
         root,
-        text="Click a region = erase/keep   |   Left/Right = prev/next panel   |   "
-        "Space = preview result   |   Enter = finish   |   Esc = cancel",
+        text="Click a region = erase/keep   |   B = brush (paint extra areas)   |   E = erase strokes   |   "
+        "V = select   |   Ctrl+Z = undo   |   Space = preview   |   Left/Right = panel   |   Enter = finish   |   Esc = cancel",
         bg="#222",
         fg="#ddd",
         font=("Segoe UI", 10),
@@ -820,6 +878,9 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
     canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) * 3, "units"))
     bind_recenter(canvas, state)
 
+    def page() -> PanelResult:
+        return pages[state["page"]]
+
     def toggle(bubble: Bubble) -> None:
         bubble.erase = not bubble.erase
         render(keep_scroll=True)
@@ -829,11 +890,87 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
             bubble.erase = value
         render(keep_scroll=True)
 
+    def snapshot() -> None:
+        """Remember the panel's strokes so Ctrl+Z can undo one painting/erasing gesture."""
+        strokes = [{"width": s["width"], "points": [[p[0], p[1]] for p in s["points"]]} for s in page().manual]
+        state["history"].append((state["page"], strokes))
+        if len(state["history"]) > 200:
+            state["history"].pop(0)
+
+    def undo(_e: Any = None) -> None:
+        if state.get("stroke") is not None or state.get("erasing"):
+            return
+        for i in range(len(state["history"]) - 1, -1, -1):
+            index, strokes = state["history"][i]
+            if index == state["page"]:
+                state["history"].pop(i)
+                page().manual = strokes
+                render(keep_scroll=True)
+                return
+
+    def set_mode(mode: str) -> None:
+        state["mode"] = mode
+        state["preview"] = False
+        state["stroke"] = None
+        state["erasing"] = False
+        canvas.configure(cursor={"brush": "pencil", "erase": "dotbox"}.get(mode, "arrow"))
+        render(keep_scroll=True)
+
+    def change_brush(delta: int) -> None:
+        state["brush"] = max(3, min(160, state["brush"] + delta))
+        render(keep_scroll=True)
+
+    def to_image(event: Any) -> tuple[float, float]:
+        return ((canvas.canvasx(event.x) - state.get("ox", 0)) / state["scale"],
+                canvas.canvasy(event.y) / state["scale"])
+
+    def bubble_at(x: float, y: float) -> Bubble | None:
+        for bubble in reversed(page().bubbles):
+            if len(bubble.polygon) >= 3:
+                if cv2.pointPolygonTest(np.asarray(bubble.polygon, dtype=np.float32), (x, y), False) >= 0:
+                    return bubble
+            else:
+                bx, by, bw, bh = bubble.bbox
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return bubble
+        return None
+
+    def _segment_distance(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+        vx, vy = bx - ax, by - ay
+        wx, wy = px - ax, py - ay
+        c1 = vx * wx + vy * wy
+        if c1 <= 0:
+            return math.hypot(px - ax, py - ay)
+        c2 = vx * vx + vy * vy
+        if c2 <= c1:
+            return math.hypot(px - bx, py - by)
+        t = c1 / c2
+        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+    def stroke_hit(stroke: dict[str, Any], x: float, y: float) -> bool:
+        half = max(2.0, float(stroke["width"]) / 2.0) + 4.0
+        points = stroke["points"]
+        if len(points) == 1:
+            return math.hypot(x - points[0][0], y - points[0][1]) <= half
+        return any(
+            _segment_distance(x, y, *points[i], *points[i + 1]) <= half for i in range(len(points) - 1)
+        )
+
+    def erase_strokes_at(x: float, y: float) -> None:
+        kept = [s for s in page().manual if not stroke_hit(s, x, y)]
+        if len(kept) != len(page().manual):
+            page().manual = kept
+            render(keep_scroll=True)
+
     def render(keep_scroll: bool = False) -> None:
-        page = pages[state["page"]]
-        h, w = page.image.shape[:2]
+        current = page()
+        h, w = current.image.shape[:2]
         scale = min(1.0, max_display_width / w)
-        shown = clean_panel(page.image, page.bubbles) if state["preview"] else page.image
+        state["scale"] = scale
+        shown = (
+            clean_panel(current.image, current.bubbles, current.manual)
+            if state["preview"] else current.image
+        )
         pil = Image.fromarray(shown)
         if scale < 1.0:
             pil = pil.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
@@ -842,18 +979,17 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
         state["photo"] = ImageTk.PhotoImage(pil)
         canvas.create_image(0, 0, image=state["photo"], anchor="nw")
         if not state["preview"]:
-            for i, bubble in enumerate(page.bubbles):
+            for bubble in current.bubbles:
                 pts = [c * scale for p in bubble.polygon for c in p]
                 if len(pts) < 6:
                     continue
-                tag = f"r{i}"
                 if bubble.erase:
                     canvas.create_polygon(
-                        pts, fill="#e33", stipple="gray50", outline="#ff4040", width=3, tags=tag
+                        pts, fill="#e33", stipple="gray50", outline="#ff4040", width=3
                     )
                 else:
                     canvas.create_polygon(
-                        pts, fill="#888", stipple="gray12", outline="#cccccc", width=2, dash=(6, 4), tags=tag
+                        pts, fill="#888", stipple="gray12", outline="#cccccc", width=2, dash=(6, 4)
                     )
                 x, y = bubble.bbox[0] * scale, bubble.bbox[1] * scale
                 canvas.create_text(
@@ -863,25 +999,46 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
                     anchor="w",
                     fill="#ff6060" if bubble.erase else "#cccccc",
                     font=("Segoe UI", 10, "bold"),
-                    tags=tag,
                 )
-                canvas.tag_bind(tag, "<Button-1>", lambda _e, b=bubble: toggle(b))
+            for stroke in current.manual:
+                pts = [c * scale for p in stroke["points"] for c in p]
+                width = max(1, int(round(float(stroke["width"]) * scale)))
+                if len(pts) == 2:
+                    x, y = pts
+                    r = width / 2
+                    canvas.create_oval(x - r, y - r, x + r, y + r, fill="#e33", outline="#ff4040")
+                elif len(pts) >= 4:
+                    canvas.create_line(
+                        pts, fill="#ff4040", width=width, stipple="gray50",
+                        capstyle="round", joinstyle="round", smooth=True,
+                    )
         place_centered(canvas, state, pil.width, pil.height)
         canvas.yview_moveto(y_view)
 
-        erase_count = sum(bool(b.erase) for b in page.bubbles)
+        erase_count = sum(bool(b.erase) for b in current.bubbles)
+        mode = state["mode"]
+        mode_text = {
+            "select": "SELECT - click a region to erase/keep it",
+            "brush": f"BRUSH - drag to paint extra erase areas ({state['brush']} px)",
+            "erase": "ERASE STROKES - click/drag over painted areas to remove them",
+        }[mode]
         title.configure(
-            text=f"Panel {state['page'] + 1}/{len(pages)}: {page.name}\n"
-            f"{erase_count}/{len(page.bubbles)} regions will be erased"
-            + ("\n[PREVIEW - press Space to go back]" if state["preview"] else "")
+            text=f"Panel {state['page'] + 1}/{len(pages)}: {current.name}\n"
+            f"{erase_count}/{len(current.bubbles)} regions erased"
+            + (f", {len(current.manual)} brush strokes" if current.manual else "")
+            + f"\n\n{mode_text}"
+            + ("\n\n[PREVIEW - press Space to go back]" if state["preview"] else "")
         )
-        root.title(f"Step 3 - confirm text to erase - panel {state['page'] + 1}/{len(pages)}")
+        root.title(
+            f"Step 3 - confirm text to erase - panel {state['page'] + 1}/{len(pages)} "
+            f"[{mode}]"
+        )
         for child in list_frame.winfo_children():
             child.destroy()
         # Keep the variables alive: a Tk variable that Python garbage-collects loses its
         # value, and every box would then show unticked.
         state["check_vars"] = []
-        for bubble in page.bubbles:
+        for bubble in current.bubbles:
             var = tk.BooleanVar(master=root, value=bool(bubble.erase))
             state["check_vars"].append(var)
             text = bubble.text if len(bubble.text) <= 22 else bubble.text[:21] + "..."
@@ -900,11 +1057,59 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
                 font=("Microsoft YaHei UI", 10),
             ).pack(side="top", fill="x", pady=1)
 
+    def on_press(event: Any) -> None:
+        if state["preview"]:
+            return
+        x, y = to_image(event)
+        if state["mode"] == "brush":
+            snapshot()
+            stroke = {"width": state["brush"], "points": [[int(round(x)), int(round(y))]]}
+            page().manual.append(stroke)
+            state["stroke"] = stroke
+            # Paint the first dot right away (the image is redrawn on release).
+            r = max(1.0, float(state["brush"]) * state["scale"] / 2)
+            sx, sy = x * state["scale"] + state.get("ox", 0), y * state["scale"]
+            canvas.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#ff4040", outline="#ff4040")
+        elif state["mode"] == "erase":
+            snapshot()
+            state["erasing"] = True
+            erase_strokes_at(x, y)
+        else:
+            bubble = bubble_at(x, y)
+            if bubble is not None:
+                toggle(bubble)
+
+    def on_motion(event: Any) -> None:
+        if state["stroke"] is not None:
+            x, y = to_image(event)
+            points = state["stroke"]["points"]
+            if abs(x - points[-1][0]) + abs(y - points[-1][1]) >= 1:
+                points.append([int(round(x)), int(round(y))])
+                scale, ox = state["scale"], state.get("ox", 0)
+                canvas.create_line(
+                    points[-2][0] * scale + ox, points[-2][1] * scale,
+                    points[-1][0] * scale + ox, points[-1][1] * scale,
+                    fill="#ff4040", width=max(1, int(round(state["brush"] * scale))),
+                    stipple="gray50", capstyle="round",
+                )
+        elif state["erasing"]:
+            erase_strokes_at(*to_image(event))
+
+    def on_release(_event: Any) -> None:
+        if state["stroke"] is not None:
+            state["stroke"] = None
+            render(keep_scroll=True)
+        elif state["erasing"]:
+            state["erasing"] = False
+            render(keep_scroll=True)
+
     def go(delta: int) -> None:
         new = state["page"] + delta
         if 0 <= new < len(pages):
             state["page"] = new
             state["preview"] = False
+            state["stroke"] = None
+            state["erasing"] = False
             render()
 
     def toggle_preview(_e: Any = None) -> None:
@@ -922,13 +1127,33 @@ def review_regions_gui(results: list[PanelResult], max_display_width: int = 760)
     tk.Button(row1, text="Preview (Space)", command=toggle_preview).pack(side="left", padx=2)
     row2 = tk.Frame(footer, bg="#222")
     row2.pack(fill="x", pady=2)
-    tk.Button(row2, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
-    tk.Button(row2, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
-    tk.Button(row2, text="Finish (Enter)", command=finish).pack(side="right", padx=2)
+    tk.Button(row2, text="Select (V)", command=lambda: set_mode("select"), font=("Segoe UI", 8)).pack(side="left", padx=1)
+    tk.Button(row2, text="Brush (B)", command=lambda: set_mode("brush"), font=("Segoe UI", 8)).pack(side="left", padx=1)
+    tk.Button(row2, text="Erase (E)", command=lambda: set_mode("erase"), font=("Segoe UI", 8)).pack(side="left", padx=1)
+    tk.Button(row2, text="Brush -  [", command=lambda: change_brush(-4), font=("Segoe UI", 8)).pack(side="left", padx=1)
+    tk.Button(row2, text="Brush +  ]", command=lambda: change_brush(4), font=("Segoe UI", 8)).pack(side="left", padx=1)
+    row3 = tk.Frame(footer, bg="#222")
+    row3.pack(fill="x", pady=2)
+    tk.Button(row3, text="Undo stroke (Ctrl+Z)", command=undo).pack(side="left", padx=2)
+    tk.Button(row3, text="Clear strokes (panel)", command=lambda: (snapshot(), page().manual.clear(), render(keep_scroll=True))).pack(side="left", padx=2)
+    row4 = tk.Frame(footer, bg="#222")
+    row4.pack(fill="x", pady=2)
+    tk.Button(row4, text="< Prev (Left)", command=lambda: go(-1)).pack(side="left", padx=2)
+    tk.Button(row4, text="Next (Right) >", command=lambda: go(1)).pack(side="left", padx=2)
+    tk.Button(row4, text="Finish (Enter)", command=finish).pack(side="right", padx=2)
 
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_motion)
+    canvas.bind("<ButtonRelease-1>", on_release)
     root.bind("<Left>", lambda _e: go(-1))
     root.bind("<Right>", lambda _e: go(1))
     root.bind("<space>", toggle_preview)
+    root.bind("<b>", lambda _e: set_mode("brush"))
+    root.bind("<e>", lambda _e: set_mode("erase"))
+    root.bind("<v>", lambda _e: set_mode("select"))
+    root.bind("<Control-z>", undo)
+    root.bind("<bracketleft>", lambda _e: change_brush(-4))
+    root.bind("<bracketright>", lambda _e: change_brush(4))
     root.bind("<Return>", finish)
     root.bind("<Escape>", lambda _e: root.destroy())
     render()
@@ -989,7 +1214,7 @@ def write_results(
     for p_idx, result in enumerate(results, start=1):
         stem = Path(result.name).stem
         out_name = f"{stem}.{ext}"
-        _save_rgb_array(clean_panel(result.image, result.bubbles), output_dir / out_name, ext)
+        _save_rgb_array(clean_panel(result.image, result.bubbles, result.manual), output_dir / out_name, ext)
         _save_rgb_array(draw_debug(result.image, result.bubbles), debug_dir / f"{stem}.jpg", "jpg")
 
         entries: list[dict[str, Any]] = []
@@ -1078,6 +1303,10 @@ def process_panels(
         decisions=load_decisions(decisions_path),
         log_fn=log_fn,
     )
+    manual_path = output_dir / MANUAL_FILE
+    manual = load_manual(manual_path)
+    for result in results:
+        result.manual = manual.get(result.name, [])
     if review_fn is not None:
         if log_fn is not None:
             log_fn("Confirm the text regions to erase in the review window...")
@@ -1086,6 +1315,7 @@ def process_panels(
                 log_fn("Review cancelled, nothing was written.")
             return None
     save_decisions(decisions_path, results)
+    save_manual(manual_path, results)
 
     manifest = write_results(results, panels_dir, output_dir, image_format=image_format)
     total = sum(len(r.bubbles) for r in results)
