@@ -403,3 +403,23 @@ def test_main_applies_saved_rotation(tmp_path: Path) -> None:
     assert report["panels"][0]["texts"][0]["rotation"] == 90.0
     out = np.asarray(Image.open(chap / "step5" / "panel_001.png").convert("RGB"))
     assert np.any(out != img)
+
+
+def test_custom_text_color_roundtrip_and_render(tmp_path: Path) -> None:
+    from seikou_translator.step5_typeset import _text_colors
+
+    path = tmp_path / "overrides.json"
+    save_overrides(path, {"a": Override(color="#123456")})
+    loaded = load_overrides(path)["a"]
+    assert loaded.color == "#123456"
+
+    # Bubble: custom color, no outline.
+    assert _text_colors({"type": "bubble", "fill_color": [255, 255, 255]}, Override(color="#ff0000"))[0] == (255, 0, 0)
+    # Text on artwork: custom color with a contrasting outline.
+    color, outline, width = _text_colors({"type": "free"}, Override(color="#ffff00"))
+    assert color == (255, 255, 0) and outline == (0, 0, 0) and width == 3
+
+    img, entry = _bubble_panel()
+    out, _ = render_panel(img, [entry], FONT, {"p001_b01": Override(color="#ff0000")})
+    red = (out[:, :, 0] > 200) & (out[:, :, 1] < 80) & (out[:, :, 2] < 80)
+    assert red.sum() > 100  # the translation is drawn in red

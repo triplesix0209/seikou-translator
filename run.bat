@@ -234,7 +234,8 @@ exit /b %errorlevel%
 :step6
 echo.
 echo [Step 6] Split the long chapter at Step 5 panel boundaries -^> %SPLIT_DIR%
-echo Click a dashed panel edge to add/remove a cut there (never cuts through artwork).
+echo Use Left/Right or Prev/Next to go through the panels.
+echo Space/checkbox = cut after this panel; click the ruler near an edge = cut there.
 echo Auto split keeps each part under N px; Enter saves (no cuts = keep the chapter whole).
 "%PY%" step6.py "%FINAL_DIR%" -o "%SPLIT_DIR%" --review
 exit /b %errorlevel%

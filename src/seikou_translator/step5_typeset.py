@@ -142,6 +142,7 @@ class Override:
     width: int | None = None  # manual text box size (image px); None = fit the bubble shape
     height: int | None = None
     rotation: float = 0.0  # degrees, positive = clockwise
+    color: str | None = None  # "#rrggbb"; None = automatic color
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {"dx": self.dx, "dy": self.dy}
@@ -153,13 +154,45 @@ class Override:
             data["width"], data["height"] = int(self.width), int(self.height)
         if self.rotation:
             data["rotation"] = round(float(self.rotation), 1)
+        if self.color:
+            data["color"] = self.color
         return data
 
     def is_default(self) -> bool:
         return (
             self.size is None and not self.dx and not self.dy and self.line_spacing is None
             and self.width is None and self.height is None and not self.rotation
+            and self.color is None
         )
+
+
+def rgb_to_hex(color: tuple[int, int, int] | list[int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*(int(v) for v in color[:3]))
+
+
+def hex_to_rgb(value: Any) -> tuple[int, int, int] | None:
+    """Parse '#rgb', '#rrggbb' or [r, g, b] into an RGB tuple."""
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        try:
+            return tuple(max(0, min(255, int(v))) for v in value[:3])  # type: ignore[return-value]
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lstrip("#")
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if len(text) != 6:
+        return None
+    try:
+        return int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+    except ValueError:
+        return None
+
+
+def normalize_color(value: Any) -> str | None:
+    rgb = hex_to_rgb(value)
+    return rgb_to_hex(rgb) if rgb else None
 
 
 def wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> list[str]:
@@ -369,15 +402,24 @@ def contrast_ratio(a: Any, b: Any) -> float:
 MIN_TEXT_CONTRAST = 3.0
 
 
-def _text_colors(entry: Entry) -> tuple[tuple[int, int, int], tuple[int, int, int] | None, int]:
-    """Lettering color for a region: keep the original text color when it reads well on the bubble."""
+def _text_colors(
+    entry: Entry,
+    override: Override | None = None,
+) -> tuple[tuple[int, int, int], tuple[int, int, int] | None, int]:
+    """Lettering color for a region: custom color, else the original/automatic one."""
+    custom = hex_to_rgb(override.color) if override is not None and override.color else None
     fill = entry.get("fill_color")
     if entry.get("type") in ("bubble", "box") and fill:
+        if custom:
+            return custom, None, 0
         original = entry.get("text_color")
         if original and contrast_ratio(original, fill) >= MIN_TEXT_CONTRAST:
             return (int(original[0]), int(original[1]), int(original[2])), None, 0
         lum = 0.299 * fill[0] + 0.587 * fill[1] + 0.114 * fill[2]
         return ((0, 0, 0), None, 0) if lum >= 128 else ((255, 255, 255), None, 0)
+    if custom:  # text on artwork / free text: outline in the contrasting color
+        outline = (0, 0, 0) if _relative_luminance(custom) > 0.45 else (255, 255, 255)
+        return custom, outline, 3
     return (0, 0, 0), (255, 255, 255), 3  # text on artwork: black with a white outline
 
 
@@ -463,7 +505,7 @@ def render_panel(
         layout = layout_text(text, mask, font_path, override, line_spacing=line_spacing)
         layouts[entry["id"]] = layout
         font = _font(font_path, layout.size)
-        color, stroke, stroke_w = _text_colors(entry)
+        color, stroke, stroke_w = _text_colors(entry, override)
         rotation = float(override.rotation) if override is not None else 0.0
         if abs(rotation) > 0.01:
             _draw_rotated_block(pil, layout, font, color, stroke, stroke_w, rotation)
@@ -592,7 +634,7 @@ def load_overrides(path: Path) -> dict[str, Override]:
         k: Override(
             size=v.get("size"), dx=int(v.get("dx", 0)), dy=int(v.get("dy", 0)),
             line_spacing=v.get("line_spacing"), width=v.get("width"), height=v.get("height"),
-            rotation=float(v.get("rotation", 0) or 0),
+            rotation=float(v.get("rotation", 0) or 0), color=normalize_color(v.get("color")),
         )
         for k, v in data.items()
     }
@@ -656,7 +698,7 @@ def review_layout_gui(
 ) -> bool:
     """Adjust font (style["font"]), size (+/-, wheel+Ctrl) and position (drag). False = cancelled."""
     import tkinter as tk
-    from tkinter import filedialog, simpledialog, ttk
+    from tkinter import colorchooser, filedialog, simpledialog, ttk
     from PIL import ImageTk
 
     pages = [j for j in jobs if j.entries]
@@ -671,7 +713,7 @@ def review_layout_gui(
 
     tk.Label(
         root,
-        text="Click a text = select   |   drag = move   |   drag yellow handles = resize box   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   Q / W = rotate   |   R = reset   |   "
+        text="Click a text = select   |   drag = move   |   drag yellow handles = resize box   |   +/- or Ctrl+wheel = font size   |   [ / ] = line height   |   Q / W = rotate   |   C = text color   |   R = reset   |   "
         "B = show/hide boxes   |   T = add free text   |   Del = delete free text   |   Left/Right = panel   |   Ctrl+S = save   |   Esc = cancel",
         bg="#222", fg="#ddd", font=("Segoe UI", 10),
     ).pack(side="top", fill="x", pady=4)
@@ -864,6 +906,69 @@ def review_layout_gui(
     rotation_buttons.append(zero_button)
     rotation_var.trace_add("write", on_rotation_changed)
     rotation_spin.bind("<FocusOut>", lambda _e: sync_rotation_control())
+
+    # ---- text color of the selected text block ----
+    def selected_entry() -> Entry | None:
+        return next((e for e in page().entries if e["id"] == state["sel"]), None)
+
+    def sync_color_control(sel: Entry | None = None) -> None:
+        if sel is None and state["sel"]:
+            sel = selected_entry()
+        sid = sel["id"] if sel is not None else None
+        ov = overrides.get(sid) if sid else None
+        custom = ov.color if ov is not None else None
+        if sel is not None:
+            color = _text_colors(sel, ov)[0]
+            hex_color = rgb_to_hex(color)
+            fg = "#000000" if _relative_luminance(color) > 0.45 else "#ffffff"
+            color_swatch.configure(bg=hex_color, activebackground=hex_color, fg=fg,
+                                   state="normal")
+            color_value.configure(text=hex_color if custom else "auto",
+                                  fg="#ffd400" if custom else "#888888")
+            color_auto.configure(state="normal" if custom else "disabled")
+        else:
+            color_swatch.configure(bg="#333333", activebackground="#333333", fg="#ffffff",
+                                   state="disabled")
+            color_value.configure(text="auto", fg="#888888")
+            color_auto.configure(state="disabled")
+
+    def pick_color(_e: Any = None) -> None:
+        sel = selected_entry()
+        if sel is None:
+            return
+        ov = overrides.get(sel["id"])
+        current = _text_colors(sel, ov)[0]
+        picked = colorchooser.askcolor(color=rgb_to_hex(current), parent=root, title="Text color")
+        if not picked or picked[0] is None:
+            return
+        overrides.setdefault(sel["id"], Override()).color = rgb_to_hex(picked[0])
+        sync_color_control(sel)
+        render()
+
+    def auto_color(_e: Any = None) -> None:
+        if not state["sel"]:
+            return
+        ov = overrides.get(state["sel"])
+        if ov is not None:
+            ov.color = None
+        sync_color_control()
+        render()
+
+    color_row = tk.Frame(font_box, bg="#222")
+    color_row.pack(fill="x", pady=(6, 0))
+    tk.Label(color_row, text="Text color:", bg="#222", fg="#ddd", font=("Segoe UI", 10)).pack(side="left")
+    color_swatch = tk.Button(
+        color_row, text="Pick...", width=7, command=pick_color, font=("Segoe UI", 8),
+        state="disabled", bg="#333333", fg="#ffffff",
+    )
+    color_swatch.pack(side="left", padx=6)
+    color_value = tk.Label(color_row, text="auto", bg="#222", fg="#888888", font=("Segoe UI", 8))
+    color_value.pack(side="left")
+    color_auto = tk.Button(
+        color_row, text="Auto", command=auto_color, font=("Segoe UI", 8), state="disabled"
+    )
+    color_auto.pack(side="left", padx=(6, 0))
+
     tk.Button(font_row, text="Browse...", command=browse_font, font=("Segoe UI", 8)).pack(side="left", before=use_global_btn)
 
     info = tk.Label(right, bg="#222", fg="#fff", font=("Segoe UI", 11), anchor="nw", justify="left", wraplength=360)
@@ -963,6 +1068,7 @@ def review_layout_gui(
                 (f"Text box: {ov.width} x {ov.height}  (manual, R = auto)" if ov.width and ov.height
                  else "Text box: auto (drag the yellow handles to resize)"),
                 f"Rotation: {ov.rotation:g}°  (Q/W or the box above)",
+                f"Text color: {ov.color or 'auto'}  (C or the swatch above)",
             ]
         else:
             lines.append("Click a text block to adjust or edit it.")
@@ -977,6 +1083,7 @@ def review_layout_gui(
         state["edit_id"] = sid
         ov = overrides.get(sid) if sid else None
         sync_rotation_control(float(ov.rotation) if ov is not None else 0.0, enabled=sel is not None)
+        sync_color_control(sel)
         text_edit.configure(state="normal")
         text_edit.delete("1.0", "end")
         if sel is None:
@@ -1136,6 +1243,7 @@ def review_layout_gui(
         if state["sel"]:
             overrides.pop(state["sel"], None)
             sync_rotation_control(0.0, True)
+            sync_color_control()
             render()
 
     def add_text(_e: Any = None) -> None:
@@ -1160,6 +1268,7 @@ def review_layout_gui(
             else None
         )
         own_rotation = float(selected_override.rotation) if selected_override is not None else 0.0
+        own_color = selected_override.color if selected_override is not None else None
         line_spacing = (
             own_line_spacing if own_line_spacing is not None
             else float(style.get("line_spacing", DEFAULT_LINE_SPACING))
@@ -1176,7 +1285,8 @@ def review_layout_gui(
         y = int(round(min(max(0.0, view_y - box_h / 2), height - box_h)))
         job.entries.append(free_entry(job.name, n, text.strip(), [x, y, box_w, box_h], fid))
         overrides[fid] = Override(
-            size=size, line_spacing=own_line_spacing, width=box_w, height=box_h, rotation=own_rotation
+            size=size, line_spacing=own_line_spacing, width=box_w, height=box_h,
+            rotation=own_rotation, color=own_color,
         )
         state["sel"] = fid
         state["edit_id"] = None
@@ -1242,6 +1352,8 @@ def review_layout_gui(
     root.bind("<Q>", shortcut(lambda: rotate_by(-5)))
     root.bind("<w>", shortcut(lambda: rotate_by(5)))
     root.bind("<W>", shortcut(lambda: rotate_by(5)))
+    root.bind("<c>", shortcut(pick_color))
+    root.bind("<C>", shortcut(pick_color))
     root.bind("<Left>", shortcut(lambda: go(-1)))
     root.bind("<Right>", shortcut(lambda: go(1)))
     canvas.bind("<ButtonPress-1>", lambda _e: canvas.focus_set(), add="+")
@@ -1308,6 +1420,7 @@ def write_outputs(
                         "id": k, "size": v.size, "box": list(v.box), "lines": v.lines,
                         "overflow": v.overflow,
                         "rotation": float((overrides.get(k) or Override()).rotation),
+                        "color": (overrides.get(k) or Override()).color,
                     }
                     for k, v in layouts.items()
                 ],
