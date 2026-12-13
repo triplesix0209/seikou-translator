@@ -22,6 +22,9 @@ STYLE_FILE = "style.json"
 FREE_TEXTS_FILE = "free_texts.json"
 DEFAULT_LINE_SPACING = 1.18  # line height = font size x this
 VIETNAMESE_SAMPLE = "ạỡừẫđ"
+# Default comic lettering font (mixed case, clear "?" / "!", Vietnamese glyphs), looked up by file
+# name in the system / per-user font folders.
+DEFAULT_FONT_FILES = ["000 CCVictorySpeechLower Regular.ttf"]
 FONT_CANDIDATES = [
     Path("C:/Windows/Fonts/seguisb.ttf"),  # Segoe UI Semibold
     Path("C:/Windows/Fonts/segoeuib.ttf"),
@@ -33,7 +36,8 @@ Entry = dict[str, Any]
 
 
 def find_font(explicit: Path | None = None, fonts_dir: Path = Path("assets/fonts")) -> Path:
-    """--font, else the first font in assets/fonts, else a Windows font with Vietnamese glyphs."""
+    """--font, else the first font in assets/fonts, else the default comic font (000 CCVictorySpeechLower)
+    if installed, else a Windows font with Vietnamese glyphs."""
     if explicit is not None:
         if not explicit.exists():
             raise FileNotFoundError(f"Font not found: {explicit}")
@@ -43,6 +47,10 @@ def find_font(explicit: Path | None = None, fonts_dir: Path = Path("assets/fonts
             found = sorted(fonts_dir.glob(pattern))
             if found:
                 return found[0]
+    for directory in font_dirs():
+        for name in DEFAULT_FONT_FILES:
+            if (directory / name).exists():
+                return directory / name
     for candidate in FONT_CANDIDATES:
         if candidate.exists():
             return candidate

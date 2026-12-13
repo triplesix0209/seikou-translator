@@ -423,3 +423,18 @@ def test_custom_text_color_roundtrip_and_render(tmp_path: Path) -> None:
     out, _ = render_panel(img, [entry], FONT, {"p001_b01": Override(color="#ff0000")})
     red = (out[:, :, 0] > 200) & (out[:, :, 1] < 80) & (out[:, :, 2] < 80)
     assert red.sum() > 100  # the translation is drawn in red
+
+
+def test_find_font_prefers_default_comic_font(tmp_path, monkeypatch) -> None:
+    from seikou_translator import step5_typeset as s5
+
+    installed = tmp_path / "Fonts"
+    installed.mkdir()
+    default = installed / s5.DEFAULT_FONT_FILES[0]
+    default.write_bytes(b"")
+    monkeypatch.setattr(s5, "font_dirs", lambda: [installed])
+    assert s5.find_font(fonts_dir=tmp_path / "no_assets") == default
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "mine.ttf").write_bytes(b"")
+    assert s5.find_font(fonts_dir=assets) == assets / "mine.ttf"  # assets/fonts still wins
