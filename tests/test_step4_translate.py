@@ -147,12 +147,13 @@ def test_ollama_fn_chunks_and_sends_schema(monkeypatch) -> None:
     def fake_post(url, payload, headers, timeout=120):
         calls.append((url, payload))
         items = json.loads(payload["messages"][0]["content"].split("Items:\n", 1)[1].rsplit("\nReturn JSON", 1)[0])
-        return {"message": {"content": json.dumps({"items": [{"id": i["id"], "translation": "VI:" + i["text"]} for i in items]})}}
+        vi = {"你好": "Xin chào", "再见": "Tạm biệt"}
+        return {"message": {"content": json.dumps({"items": [{"id": i["id"], "translation": vi[i["text"]]} for i in items]})}}
 
     monkeypatch.setattr(s4, "_post_json", fake_post)
     fn = s4.make_ollama_fn("qwen-test", host="http://h:1/", glossary=["你 = ngươi"], chunk_size=1, log_fn=None)
     out = fn([{"id": "x", "type": "bubble", "text": "你好"}, {"id": "y", "type": "box", "text": "再见"}])
-    assert out == {"x": "VI:你好", "y": "VI:再见"}
+    assert out == {"x": "Xin chào", "y": "Tạm biệt"}
     assert len(calls) == 2
     url, payload = calls[0]
     assert url == "http://h:1/api/chat"
@@ -189,3 +190,41 @@ def test_auto_engine_prefers_running_ollama(tmp_path: Path, monkeypatch) -> None
     assert seen["model"] == "other:7b"  # default model missing -> first installed one
     assert [(e["translation"], e["engine"]) for e in load_entries(saved)] == [
         ("O:你好", "ollama:other:7b"), ("O:再见", "ollama:other:7b")]
+
+
+def test_ollama_fix_pass_retranslates_lines_with_leftover_chinese(monkeypatch) -> None:
+    from seikou_translator import step4_translate as s4
+
+    prompts = []
+
+    def fake_post(url, payload, headers, timeout=120):
+        prompt = payload["messages"][0]["content"]
+        prompts.append(prompt)
+        if prompt.startswith("You are a professional translator of Chinese manhua into Vietnamese.\nThe draft"):
+            items = [{"id": "a", "translation": "Tam thái gia, phía trên trông cả vào ngài!"}]
+        else:
+            items = [{"id": "a", "translation": "Tam Thái爷, việc phía trên đã giao cho ngài rồi!"},
+                     {"id": "b", "translation": "Chém!"}]
+        return {"message": {"content": json.dumps({"items": items}, ensure_ascii=False)}}
+
+    monkeypatch.setattr(s4, "_post_json", fake_post)
+    fn = s4.make_ollama_fn("m", log_fn=None)
+    out = fn([{"id": "a", "type": "bubble", "text": "三太爷，上面就交给您了！"},
+              {"id": "b", "type": "bubble", "text": "斩！"}])
+    assert out == {"a": "Tam thái gia, phía trên trông cả vào ngài!", "b": "Chém!"}
+    assert len(prompts) == 2
+    assert "[b] 斩！ => Chém!" in prompts[1]  # good lines are sent as context
+    assert '"draft": "Tam Thái爷' in prompts[1]
+
+
+def test_ollama_drops_lines_that_stay_chinese(monkeypatch) -> None:
+    from seikou_translator import step4_translate as s4
+
+    def fake_post(url, payload, headers, timeout=120):
+        return {"message": {"content": json.dumps({"items": [{"id": "a", "translation": "Tam 爷"}]},
+                                                  ensure_ascii=False)}}
+
+    monkeypatch.setattr(s4, "_post_json", fake_post)
+    out = s4.make_ollama_fn("m", log_fn=None)([{"id": "a", "type": "bubble", "text": "三太爷"}])
+    assert out == {}  # left to the Google fallback / reviewer instead of keeping mixed text
+    assert s4.has_cjk("Tam 爷") and not s4.has_cjk("Tam thái gia!")

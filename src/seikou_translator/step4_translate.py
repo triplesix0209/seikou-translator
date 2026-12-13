@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -105,12 +106,37 @@ def make_google_fn(target: str = "vi", delay: float = 0.15, log_fn: Callable[[st
     return _translate
 
 
+FIX_PROMPT = """You are a professional translator of Chinese manhua into Vietnamese.
+The draft translations below still contain Chinese characters or are empty. Rewrite each of them as
+natural, fully Vietnamese text: no Chinese characters at all; names and titles in Sino-Vietnamese
+(Hán Việt), e.g. 三太爷 = Tam thái gia, 少爷 = thiếu gia. Keep the meaning and the tone.
+{glossary}
+Context (nearby lines of the same chapter, already translated):
+{context}
+
+Fix these items (return one object per id):
+{items}
+"""
+
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def has_cjk(text: str) -> bool:
+    """True if the text still contains Chinese characters (an incomplete translation)."""
+    return bool(CJK_RE.search(text or ""))
+
+
 TRANSLATE_PROMPT = """You are a professional translator of Chinese manhua (comics) into natural, fluent Vietnamese.
 Translate every item of the JSON list below. Rules:
 - Items are in reading order and belong to one chapter; use the surrounding lines as context.
 - Keep forms of address and pronouns consistent for each character (choose Vietnamese pronouns that
   fit the genre and the relationship, e.g. ta/ngươi, huynh/đệ, tỷ/muội, ngài, ...).
 - Use Sino-Vietnamese (Hán Việt) readings for personal names, place names, ranks and techniques.
+- The output must be 100% Vietnamese: NEVER copy any Chinese character (汉字) into a translation.
+  Convert every name and title completely, e.g. 爷 -> gia: 三太爷 = Tam thái gia, 少爷 = thiếu gia,
+  老爷 = lão gia, 王爷 = vương gia; 大人 = đại nhân, 前辈 = tiền bối, 师父 = sư phụ, 师兄 = sư huynh,
+  公子 = công tử, 小姐 = tiểu thư, 陛下 = bệ hạ, 殿下 = điện hạ.
+- Translate the meaning naturally, not word by word (e.g. 交给您了 = "trông cả vào ngài", 少废话 = "bớt nói nhảm").
 - Keep it short enough to fit a speech bubble; keep the tone (shouting, questions, ellipses).
 - type "sfx": give a short Vietnamese onomatopoeia or a 1-2 word meaning.
 - type "box": narration / caption style.
@@ -182,17 +208,19 @@ def make_ollama_fn(
         "required": ["items"],
     }
 
-    def _call(items: list[dict[str, str]]) -> dict[str, str]:
-        prompt = TRANSLATE_PROMPT.replace("{glossary}", glossary_text).replace(
-            "{items}", json.dumps(items, ensure_ascii=False, indent=1)
-        ) + '\nReturn JSON as {"items": [{"id": ..., "translation": ...}, ...]}.'
+    def _call(items: list[dict[str, str]], prompt: str | None = None) -> dict[str, str]:
+        if prompt is None:
+            prompt = TRANSLATE_PROMPT.replace("{glossary}", glossary_text).replace(
+                "{items}", json.dumps(items, ensure_ascii=False, indent=1)
+            )
+        prompt += '\nReturn JSON as {"items": [{"id": ..., "translation": ...}, ...]}.'
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,  # thinking models (qwen3...) are much slower and add nothing here
             "format": schema,
-            "options": {"temperature": 0.3, "num_ctx": num_ctx},
+            "options": {"temperature": 0.2, "num_ctx": num_ctx},
         }
         last_exc: Exception | None = None
         for attempt in range(2):
@@ -216,6 +244,36 @@ def make_ollama_fn(
             time.sleep(1.0)
         raise RuntimeError(f"Ollama request failed: {last_exc}")
 
+    def _fix(items: list[dict[str, str]], got: dict[str, str]) -> None:
+        """Second pass for lines that came back empty or still containing Chinese characters."""
+        bad = [it for it in items if not got.get(it["id"]) or has_cjk(got[it["id"]])]
+        if not bad:
+            return
+        if log_fn is not None:
+            log_fn(f"  Ollama: fixing {len(bad)} line(s) with leftover Chinese / no answer...")
+        context = "\n".join(
+            f"[{it['id']}] {it['text']} => {got[it['id']]}" for it in items
+            if got.get(it["id"]) and not has_cjk(got[it["id"]])
+        ) or "(none)"
+        fix_items = [{**it, "draft": got.get(it["id"], "")} for it in bad]
+        prompt = (
+            FIX_PROMPT.replace("{glossary}", glossary_text)
+            .replace("{context}", context)
+            .replace("{items}", json.dumps(fix_items, ensure_ascii=False, indent=1))
+        )
+        try:
+            fixed = _call(fix_items, prompt)
+        except RuntimeError as exc:
+            fixed = {}
+            if log_fn is not None:
+                log_fn(f"  [!] fix pass failed: {exc}")
+        for it in bad:
+            new = fixed.get(it["id"], "")
+            if new and not has_cjk(new):
+                got[it["id"]] = new
+            else:
+                got.pop(it["id"], None)  # still broken: leave it to the fallback / the reviewer
+
     def _translate(entries: list[Entry]) -> dict[str, str]:
         out: dict[str, str] = {}
         for start in range(0, len(entries), chunk_size):
@@ -224,12 +282,15 @@ def make_ollama_fn(
             if log_fn is not None:
                 log_fn(f"  Ollama ({model}): items {start + 1}-{start + len(chunk)} / {len(entries)}")
             try:
-                out.update(_call(items))
+                got = _call(items)
             except RuntimeError as exc:
                 if not out:
                     raise  # nothing worked: let the caller report it and fall back
                 if log_fn is not None:
                     log_fn(f"  [!] {exc}")  # keep earlier chunks; missing ids fall back to Google
+                continue
+            _fix(items, got)
+            out.update(got)
         return out
 
     return _translate
