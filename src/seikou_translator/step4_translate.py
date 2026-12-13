@@ -343,7 +343,6 @@ def _readonly_key(event: Any) -> str | None:
 def review_translations_gui(
     doc: dict[str, Any],
     images_dir: Path,
-    retranslate_fn: Callable[[str], str] | None = None,
     max_display_width: int = 640,
     translators: list[tuple[str, str, TranslateFn]] | None = None,
 ) -> bool:
@@ -553,17 +552,6 @@ def review_translations_gui(
                 bg="#2b2b2b", fg="#9cf", font=("Segoe UI", 9, "bold"),
             )
             engine_labels[b["id"]].pack(side="left")
-            if retranslate_fn is not None:
-                def redo(entry: Entry = b) -> None:
-                    try:
-                        new = retranslate_fn(entry["text"])
-                    except Exception as exc:  # noqa: BLE001
-                        new = f"[error: {exc}]"
-                    widget = editors[entry["id"]]
-                    widget.delete("1.0", "end")
-                    widget.insert("1.0", new)
-
-                tk.Button(head, text="Google", command=redo, font=("Segoe UI", 8)).pack(side="right")
             for label, engine_name, fn in reversed(translators):
                 tk.Button(
                     head, text=label, font=("Segoe UI", 8),
@@ -734,14 +722,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.review:
         images_dir = Path(doc.get("source_dir", step3_dir.parent / "step2"))
         print("Review and edit the translations in the review window...")
-        retranslate_one = lambda text: google_translate_text(text, target=args.target)  # noqa: E731
         # Per-line "Ollama" button (whole panel sent as context) whenever Ollama is running.
         translators: list[tuple[str, str, TranslateFn]] = []
         if ollama_ok:
             translators.append(("Ollama", ollama_name, make_ollama_fn(
                 ollama_model, host=ollama_host, glossary=glossary, chunk_size=200, log_fn=None)))
             print(f"  Review window: 'Ollama' buttons use {ollama_model}.")
-        if review_translations_gui(doc, images_dir, retranslate_fn=retranslate_one, translators=translators):
+        if review_translations_gui(doc, images_dir, translators=translators):
             write_outputs(doc, output_dir)
             print(f"Review saved to {output_dir}")
         else:
