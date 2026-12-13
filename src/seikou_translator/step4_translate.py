@@ -206,6 +206,16 @@ def _parse_translation_list(text: str) -> dict[str, str]:
     }
 
 
+def ollama_models(host: str = DEFAULT_OLLAMA_HOST, timeout: float = 1.5) -> list[str] | None:
+    """Installed Ollama model names, or None if the server is not reachable."""
+    try:
+        with urllib.request.urlopen(host.rstrip("/") + "/api/tags", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [str(m.get("name", "")) for m in data.get("models", [])]
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
 def make_ollama_fn(
     model: str = DEFAULT_OLLAMA_MODEL,
     host: str = DEFAULT_OLLAMA_HOST,
@@ -400,8 +410,16 @@ def review_translations_gui(
     images_dir: Path,
     retranslate_fn: Callable[[str], str] | None = None,
     max_display_width: int = 640,
+    translators: list[tuple[str, TranslateFn]] | None = None,
 ) -> bool:
-    """Edit translations panel by panel. Returns False if cancelled (edits discarded)."""
+    """Edit translations panel by panel. Returns False if cancelled (edits discarded).
+
+    translators: extra engines as (button label, TranslateFn), e.g. ("Ollama", ...). Each line gets a
+    button per engine (the whole panel is sent as context, only that line is replaced) and the panel
+    header gets a button that retranslates every line of the panel. Calls run in a background thread.
+    """
+    import queue
+    import threading
     import tkinter as tk
     from PIL import Image, ImageTk
 
@@ -414,6 +432,9 @@ def review_translations_gui(
     root.geometry("1360x920")
     state: dict[str, Any] = {"page": 0, "photo": None, "ok": False, "selected": None, "scale": 1.0}
     editors: dict[str, tk.Text] = {}
+    translators = list(translators or [])
+    results: "queue.Queue[tuple[int, dict[str, str] | None, str]]" = queue.Queue()
+    busy: dict[str, Any] = {"jobs": 0}
 
     tk.Label(
         root,
@@ -442,6 +463,10 @@ def review_translations_gui(
     right.pack_propagate(False)
     title = tk.Label(right, bg="#222", fg="#fff", font=("Segoe UI", 11, "bold"), anchor="w", justify="left")
     title.pack(side="top", fill="x", padx=8, pady=(4, 6))
+    panel_bar = tk.Frame(right, bg="#222")
+    panel_bar.pack(side="top", fill="x", padx=8, pady=(0, 4))
+    status = tk.Label(panel_bar, bg="#222", fg="#fc6", font=("Segoe UI", 9), anchor="w")
+    status.pack(side="left", fill="x", expand=True)
     footer = tk.Frame(right, bg="#222")
     footer.pack(side="bottom", fill="x", padx=8, pady=8)
 
@@ -463,6 +488,59 @@ def review_translations_gui(
             text = widget.get("1.0", "end").strip()
             b["translation"] = text
             b["reviewed"] = True
+
+    def run_engine(label: str, fn: TranslateFn, only_id: str | None = None) -> None:
+        """Translate the current panel with `fn` in a thread; replace one line or all of them."""
+        page_idx = state["page"]
+        entries = [
+            {"id": b["id"], "type": b["type"], "text": b["text"]}
+            for b in pages[page_idx]["bubbles"] if is_translatable(b)
+        ]
+        if only_id is not None and label == "Google":
+            entries = [e for e in entries if e["id"] == only_id]  # no context benefit, keep it fast
+        busy["jobs"] += 1
+        status.configure(text=f"{label}: translating {'1 line' if only_id else f'{len(entries)} lines'}...")
+
+        def work() -> None:
+            try:
+                out = fn(entries)
+                if only_id is not None:
+                    out = {only_id: out.get(only_id, "")}
+                results.put((page_idx, out, label))
+            except Exception as exc:  # noqa: BLE001 - show it in the window
+                results.put((page_idx, None, f"{label} failed: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def poll_results() -> None:
+        try:
+            while True:
+                page_idx, out, label = results.get_nowait()
+                busy["jobs"] = max(0, busy["jobs"] - 1)
+                if out is None:
+                    status.configure(text=label)
+                    continue
+                engine_name = f"{label.lower()}"
+                for b in pages[page_idx]["bubbles"]:
+                    text = out.get(b["id"], "").strip()
+                    if not text:
+                        continue
+                    b["engine"] = engine_name
+                    widget = editors.get(b["id"]) if page_idx == state["page"] else None
+                    if widget is not None:
+                        widget.delete("1.0", "end")
+                        widget.insert("1.0", text)
+                    else:
+                        b["translation"] = text  # user already moved to another panel
+                missing = sum(1 for v in out.values() if not v.strip())
+                status.configure(
+                    text=f"{label}: done" + (f" ({missing} line(s) empty - kept)" if missing else "")
+                    if busy["jobs"] == 0 else f"{busy['jobs']} job(s) running..."
+                )
+        except queue.Empty:
+            pass
+        if root.winfo_exists():
+            root.after(150, poll_results)
 
     def draw_regions() -> None:
         canvas.delete("region")
@@ -525,6 +603,14 @@ def review_translations_gui(
         reviewed = sum(bool(b.get("reviewed")) for b in entries)
         title.configure(text=f"Panel {state['page'] + 1}/{len(pages)}: {page.get('source')}   ({reviewed}/{len(entries)} reviewed)")
         root.title(f"Step 4 - review translations - panel {state['page'] + 1}/{len(pages)}")
+        for child in panel_bar.winfo_children():
+            if child is not status:
+                child.destroy()
+        for label, fn in reversed(translators):
+            tk.Button(
+                panel_bar, text=f"{label}: whole panel", font=("Segoe UI", 8),
+                command=lambda lb=label, f=fn: run_engine(lb, f),
+            ).pack(side="right", padx=(4, 0))
 
         for b in entries:
             box = tk.Frame(list_frame, bg="#2b2b2b", padx=6, pady=4)
@@ -546,6 +632,11 @@ def review_translations_gui(
                     widget.insert("1.0", new)
 
                 tk.Button(head, text="Google", command=redo, font=("Segoe UI", 8)).pack(side="right")
+            for label, fn in reversed(translators):
+                tk.Button(
+                    head, text=label, font=("Segoe UI", 8),
+                    command=lambda lb=label, f=fn, bid=b["id"]: run_engine(lb, f, only_id=bid),
+                ).pack(side="right", padx=(0, 4))
             # Source text: read-only but selectable (drag / Ctrl+A, then Ctrl+C), plus a Copy button.
             source = tk.Text(
                 box, height=max(1, -(-len(b["text"]) // 26)), wrap="char", font=("Microsoft YaHei UI", 11),
@@ -611,6 +702,7 @@ def review_translations_gui(
     root.bind("<Escape>", lambda _e: root.destroy())
     render()
     root.after(50, root.focus_force)
+    root.after(150, poll_results)
     root.mainloop()
     return bool(state["ok"])
 
@@ -683,9 +775,9 @@ def main(argv: list[str] | None = None) -> int:
         engine = "google"
 
     entries = load_entries(doc)
+    glossary = load_glossary(args.glossary)
     print(f"Translating {len(entries)} text regions with {engine}...")
     if engine in ("gemini", "ollama"):
-        glossary = load_glossary(args.glossary)
         if glossary:
             print(f"  Using glossary: {args.glossary} ({len(glossary)} entries)")
         if engine == "gemini":
@@ -705,7 +797,20 @@ def main(argv: list[str] | None = None) -> int:
         images_dir = Path(doc.get("source_dir", step3_dir.parent / "step2"))
         print("Review and edit the translations in the review window...")
         retranslate_one = lambda text: google_translate_text(text, target=args.target)  # noqa: E731
-        if review_translations_gui(doc, images_dir, retranslate_fn=retranslate_one):
+        translators: list[tuple[str, TranslateFn]] = []
+        installed = ollama_models(ollama_host)
+        if installed is not None:
+            if installed and ollama_model not in installed and f"{ollama_model}:latest" not in installed:
+                print(f"  Ollama model '{ollama_model}' is not installed - review button uses {installed[0]}"
+                      f" (set OLLAMA_MODEL or run: ollama pull {ollama_model}).")
+                ollama_model = installed[0]
+            if installed:
+                translators.append(("Ollama", make_ollama_fn(
+                    ollama_model, host=ollama_host, glossary=glossary, chunk_size=200, log_fn=None)))
+                print(f"  Review window: 'Ollama' buttons use {ollama_model}.")
+        if api_key:
+            translators.append(("Gemini", make_gemini_fn(api_key, model=model, glossary=glossary, log_fn=None)))
+        if review_translations_gui(doc, images_dir, retranslate_fn=retranslate_one, translators=translators):
             write_outputs(doc, output_dir)
             print(f"Review saved to {output_dir}")
         else:

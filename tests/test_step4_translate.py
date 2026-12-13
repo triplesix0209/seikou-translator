@@ -178,3 +178,9 @@ def test_ollama_fn_chunks_and_sends_schema(monkeypatch) -> None:
     assert payload["model"] == "qwen-test" and payload["think"] is False and payload["stream"] is False
     assert "items" in payload["format"]["properties"]
     assert "你 = ngươi" in payload["messages"][0]["content"]
+
+
+def test_ollama_models_returns_none_when_server_is_down() -> None:
+    from seikou_translator.step4_translate import ollama_models
+
+    assert ollama_models("http://127.0.0.1:9", timeout=0.5) is None
