@@ -66,7 +66,7 @@ echo ============================================
 echo   Step 1 : capture (auto-scroll screenshots)
 echo   Step 2 : stitch ^& split panels
 echo   Step 3 : pick panels, OCR, confirm ^& erase text in bubbles (brush extra areas)
-echo   Step 4 : rough translation (Gemini / Ollama / Google free) + review
+echo   Step 4 : rough translation (Ollama, Google free fallback) + review
 echo   Step 5 : typeset translations into the images + adjust (add free text)
 echo   Step 6 : split the very long chapter at chosen cut lines
 echo ============================================
@@ -218,7 +218,6 @@ exit /b %errorlevel%
 :step4
 echo.
 echo [Step 4] Rough translation -^> %TRANS_DIR%
-if not defined GEMINI_API_KEY if not exist ".env" echo [Tip] Put GEMINI_API_KEY=... or OLLAMA_MODEL=qwen3.5:9b in a .env file for better, context-aware translation (using Google free now).
 echo Then review/edit the translations in the window (Ctrl+S = save ^& finish).
 "%PY%" step4.py "%CLEAN_DIR%" -o "%TRANS_DIR%" --review
 exit /b %errorlevel%

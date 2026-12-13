@@ -46,11 +46,11 @@ def test_translate_document_uses_fallback_for_missing_items() -> None:
     def fallback(entries):
         return {e["id"]: f"F:{e['text']}" for e in entries}
 
-    count = translate_document(doc, primary, "gemini", fallback, "google", log_fn=None)
+    count = translate_document(doc, primary, "ollama", fallback, "google", log_fn=None)
     got = {e["id"]: (e["translation"], e["engine"], e["reviewed"]) for e in load_entries(doc)}
     assert count == 2
     assert got == {
-        "p001_b01": ("P:你好", "gemini", False),
+        "p001_b01": ("P:你好", "ollama", False),
         "p005_b01": ("F:再见", "google", False),
     }
     # The SFX that Step 3 kept on the image is not translated.
@@ -63,7 +63,7 @@ def test_primary_crash_falls_back_entirely() -> None:
     def broken(_entries):
         raise RuntimeError("HTTP 403")
 
-    count = translate_document(doc, broken, "gemini", lambda es: {e["id"]: "x" for e in es}, "google", log_fn=None)
+    count = translate_document(doc, broken, "ollama", lambda es: {e["id"]: "x" for e in es}, "google", log_fn=None)
     assert count == 2
     assert {e["engine"] for e in load_entries(doc)} == {"google"}
 
@@ -71,7 +71,7 @@ def test_primary_crash_falls_back_entirely() -> None:
 def test_merge_previous_keeps_edits_unless_source_changed() -> None:
     previous = _doc()
     entries = load_entries(previous)
-    entries[0].update(translation="Xin chào", engine="gemini", reviewed=True)
+    entries[0].update(translation="Xin chào", engine="ollama", reviewed=True)
     entries[1].update(translation="Tạm biệt", engine="google", reviewed=False)
 
     doc = _doc()
@@ -90,12 +90,15 @@ def test_write_outputs_and_cli_with_google_stub(tmp_path: Path, monkeypatch) -> 
     step3 = tmp_path / "step3"
     step3.mkdir()
     (step3 / "dialogues.json").write_text(json.dumps(_doc(), ensure_ascii=False), encoding="utf-8")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)  # no .env here
     monkeypatch.setattr(
         "seikou_translator.step4_translate.google_translate_text", lambda text, **_k: f"vi({text})"
     )
     monkeypatch.setattr("seikou_translator.step4_translate.time.sleep", lambda _s: None)
+    for var in ("TRANSLATE_ENGINE", "OLLAMA_MODEL", "OLLAMA_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    # Ollama is the default engine; with no Ollama server running, auto falls back to Google.
+    monkeypatch.setattr("seikou_translator.step4_translate.ollama_models", lambda *_a, **_k: None)
 
     assert main([str(step3)]) == 0
     out = tmp_path / "step4"
@@ -127,28 +130,6 @@ def test_dotenv_and_glossary(tmp_path: Path, monkeypatch) -> None:
     gl.write_text("# names\n宋爵爷 = Tống tước gia\n\n繁缕 = Phồn Lũ\n", encoding="utf-8")
     assert load_glossary(gl) == ["宋爵爷 = Tống tước gia", "繁缕 = Phồn Lũ"]
     assert load_glossary(tmp_path / "missing.txt") == []
-
-
-def test_gemini_request_and_response_parsing(monkeypatch) -> None:
-    from seikou_translator import step4_translate as s4
-
-    sent = {}
-
-    def fake_post(url, payload, headers, timeout=120):
-        sent.update(url=url, payload=payload, headers=headers)
-        items = json.loads(payload["contents"][0]["parts"][0]["text"].split("Items:\n", 1)[1])
-        answer = [{"id": it["id"], "translation": f"VI-{it['text']}"} for it in items]
-        return {"candidates": [{"content": {"parts": [{"text": json.dumps(answer, ensure_ascii=False)}]}}]}
-
-    monkeypatch.setattr(s4, "_post_json", fake_post)
-    fn = s4.make_gemini_fn("KEY", model="m-test", glossary=["宋爵爷 = Tống tước gia"], log_fn=None)
-    out = fn([{"id": "a", "type": "bubble", "text": "你好"}, {"id": "b", "type": "sfx", "text": "呼"}])
-
-    assert out == {"a": "VI-你好", "b": "VI-呼"}
-    assert sent["url"].endswith("/models/m-test:generateContent")
-    assert sent["headers"] == {"x-goog-api-key": "KEY"}  # key in header, never in the URL
-    assert "宋爵爷 = Tống tước gia" in sent["payload"]["contents"][0]["parts"][0]["text"]
-    assert sent["payload"]["generationConfig"]["responseMimeType"] == "application/json"
 
 
 def test_parse_translation_list_accepts_wrapped_and_fenced_output() -> None:
@@ -184,3 +165,27 @@ def test_ollama_models_returns_none_when_server_is_down() -> None:
     from seikou_translator.step4_translate import ollama_models
 
     assert ollama_models("http://127.0.0.1:9", timeout=0.5) is None
+
+
+def test_auto_engine_prefers_running_ollama(tmp_path: Path, monkeypatch) -> None:
+    from seikou_translator import step4_translate as s4
+
+    step3 = tmp_path / "step3"
+    step3.mkdir()
+    (step3 / "dialogues.json").write_text(json.dumps(_doc(), ensure_ascii=False), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    for var in ("TRANSLATE_ENGINE", "OLLAMA_MODEL", "OLLAMA_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(s4, "ollama_models", lambda *_a, **_k: ["other:7b"])
+    seen = {}
+
+    def fake_ollama(model, **kwargs):
+        seen["model"] = model
+        return lambda entries: {e["id"]: "O:" + e["text"] for e in entries}
+
+    monkeypatch.setattr(s4, "make_ollama_fn", fake_ollama)
+    assert s4.main([str(step3)]) == 0
+    saved = json.loads((tmp_path / "step4" / "translations.json").read_text(encoding="utf-8"))
+    assert seen["model"] == "other:7b"  # default model missing -> first installed one
+    assert [(e["translation"], e["engine"]) for e in load_entries(saved)] == [
+        ("O:你好", "ollama:other:7b"), ("O:再见", "ollama:other:7b")]

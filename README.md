@@ -4,7 +4,7 @@ Pipeline dịch manhua/webtoon từng bước. Hiện tại đã triển khai:
 - **Bước 1:** Tự động cuộn màn hình, chụp ảnh vùng đọc truyện và cắt bỏ phần ảnh chồng lấn (*overlap*).
 - **Bước 2:** Ghép dọc các ảnh và tách thành từng panel riêng lẻ.
 - **Bước 3:** Chọn panel giữ lại, OCR câu thoại tiếng Trung, tìm bóng thoại và xóa chữ, lưu câu thoại + vị trí bóng để dịch. Có thể **tô thêm** các vùng cần xóa bằng chuột.
-- **Bước 4:** Dịch sơ sang tiếng Việt (Gemini API, Ollama chạy offline, hoặc Google Translate free), rồi mở cửa sổ để kiểm tra/sửa bản dịch.
+- **Bước 4:** Dịch sơ sang tiếng Việt (bằng **Ollama** chạy offline trên máy; Google Translate free làm dự phòng), rồi mở cửa sổ để kiểm tra/sửa bản dịch.
 - **Bước 5:** Ghép bản dịch vào ảnh đã xóa chữ (tự canh cỡ chữ theo bóng thoại), cửa sổ chỉnh cỡ/vị trí, **chèn thêm chữ tự do**, xuất cả chap thành một ảnh dài.
 - **Bước 6:** Chọn các **điểm cắt ngang** ảnh chap (có thể cắt xuyên panel) và xuất thành nhiều phần (`chapter_01.jpg`, `chapter_02.jpg`, ...).
 
@@ -105,27 +105,21 @@ Kết quả trong `result/<chap>/step3/`:
 ```
 
 - Chỉ dịch các vùng chữ đã được xóa ở Bước 3 (`erased: true`); SFX/chữ được giữ trên tranh thì bỏ qua.
-- Engine: `--engine auto` (mặc định) dùng **Gemini** nếu có `GEMINI_API_KEY`, không có thì dùng **Google Translate free** (không cần key, dịch từng câu, chất lượng thô). Gemini dịch cả chap trong một lần gọi nên giữ được ngữ cảnh, xưng hô và tên Hán Việt; câu nào Gemini lỗi sẽ tự dịch bù bằng Google.
-- Cấu hình Gemini: tạo file `.env` ở thư mục gốc (đã được gitignore):
+- Engine (`--engine` hoặc `TRANSLATE_ENGINE` trong `.env`): `auto` (mặc định) dùng **Ollama** nếu Ollama đang chạy và đã cài model, không thì dùng **Google Translate free** (không cần key, dịch từng câu, chất lượng thô). `ollama` / `google` để chọn hẳn một engine. Ollama dịch nhiều câu một lần nên giữ được ngữ cảnh, xưng hô và tên Hán Việt.
+- **Ollama (chạy offline trên máy):** cài [Ollama](https://ollama.com), tải model (vd `ollama pull qwen3.5:9b`) là xong. Tùy chọn trong file `.env` ở thư mục gốc (đã được gitignore):
   ```
-  GEMINI_API_KEY=your-key
-  GEMINI_MODEL=gemini-flash-latest
-  ```
-- **Ollama (chạy offline trên máy):** cài [Ollama](https://ollama.com), tải model (vd `ollama pull qwen3.5:9b`) rồi thêm vào `.env`:
-  ```
-  TRANSLATE_ENGINE=ollama
   OLLAMA_MODEL=qwen3.5:9b
   # OLLAMA_HOST=http://localhost:11434
   # OLLAMA_CHUNK=40
   ```
-  Chỉ cần `OLLAMA_MODEL` là `--engine auto` sẽ dùng Ollama khi không có `GEMINI_API_KEY`; `TRANSLATE_ENGINE=ollama` để ép dùng Ollama kể cả khi có key Gemini. Dòng lệnh: `--engine ollama --ollama-model qwen3.5:9b`. Mỗi lần gọi dịch `OLLAMA_CHUNK` câu (mặc định 40, giữ ngữ cảnh trong chunk); giảm xuống 15–20 nếu model nhỏ hay trả thiếu câu. Câu nào Ollama lỗi/thiếu sẽ tự dịch bù bằng Google. Model có chế độ "thinking" (Qwen3…) được tắt thinking để dịch nhanh hơn.
+  Nếu model trong `OLLAMA_MODEL` (mặc định `qwen3.5:9b`) chưa cài thì dùng model đầu tiên đã cài. Dòng lệnh: `--engine ollama --ollama-model qwen3.5:9b`. Mỗi lần gọi dịch `OLLAMA_CHUNK` câu (mặc định 40, giữ ngữ cảnh trong chunk); giảm xuống 15–20 nếu model nhỏ hay trả thiếu câu. Câu nào Ollama lỗi/thiếu sẽ tự dịch bù bằng Google. Model có chế độ "thinking" (Qwen3…) được tắt thinking để dịch nhanh hơn.
   - Model gợi ý cho tiếng Trung → Việt (dòng **Qwen** của Alibaba mạnh nhất về tiếng Trung, hiểu thành ngữ/xưng hô cổ trang tốt):
     - `qwen3.5:9b` (~6,6 GB, GPU 8 GB VRAM): cân bằng tốt, khuyên dùng.
     - Bản Qwen lớn hơn (vd `qwen3:30b` dạng MoE, hoặc cỡ lớn hơn của `qwen3.5` — xem ollama.com/library/qwen3.5) nếu có GPU 16–24 GB: dịch mượt và đúng xưng hô hơn rõ.
     - `qwen3:4b`: máy yếu/chỉ CPU, chất lượng thấp hơn.
     - Thay thế: `gemma3:12b` (tiếng Việt tự nhiên), `aya-expanse:8b` (chuyên dịch đa ngôn ngữ).
-- `--glossary` (mặc định `assets/glossary.txt` nếu có): bảng thuật ngữ cho Gemini/Ollama, mỗi dòng `宋爵爷 = Tống tước gia`.
-- `--review`: Cửa sổ kiểm tra từng panel: bên trái là panel gốc, bên phải là từng câu tiếng Trung + ô sửa bản dịch. Bấm vào vùng trên ảnh để nhảy tới câu đó. Câu gốc chọn được bằng chuột để copy (hoặc nút `Copy`), nút `Google` để dịch lại riêng câu đó. Nếu Ollama đang chạy (hoặc có `GEMINI_API_KEY`) sẽ có thêm nút `Ollama` / `Gemini` ở từng câu (gửi cả panel làm ngữ cảnh nhưng chỉ thay câu đó) và nút `Ollama: whole panel` / `Gemini: whole panel` phía trên để dịch lại mọi câu của panel; chạy nền nên cửa sổ không bị đơ, tiến độ hiện ở dòng trạng thái màu vàng. Nút Ollama dùng `OLLAMA_MODEL` (nếu chưa cài model đó thì dùng model đầu tiên đã cài). `←/→` chuyển panel (khi đang gõ trong ô bản dịch thì dùng `Alt+←/→` hoặc `PageUp/PageDown`; bấm vào ảnh để thoát khỏi ô gõ), `Ctrl+S` lưu và hoàn tất, `Esc` hủy (bỏ các sửa đổi, bản dịch sơ vẫn giữ).
+- `--glossary` (mặc định `assets/glossary.txt` nếu có): bảng thuật ngữ cho Ollama, mỗi dòng `宋爵爷 = Tống tước gia`.
+- `--review`: Cửa sổ kiểm tra từng panel: bên trái là panel gốc, bên phải là từng câu tiếng Trung + ô sửa bản dịch. Bấm vào vùng trên ảnh để nhảy tới câu đó. Câu gốc chọn được bằng chuột để copy (hoặc nút `Copy`), nút `Google` để dịch lại riêng câu đó. Khi Ollama đang chạy, mỗi câu còn có nút `Ollama` để dịch lại: nút này gửi cả panel làm ngữ cảnh nhưng chỉ thay câu đó, chạy nền nên cửa sổ không bị đơ; tiến độ hiện ở dòng trạng thái màu vàng và nhãn engine của câu được cập nhật. `←/→` chuyển panel (khi đang gõ trong ô bản dịch thì dùng `Alt+←/→` hoặc `PageUp/PageDown`; bấm vào ảnh để thoát khỏi ô gõ), `Ctrl+S` lưu và hoàn tất, `Esc` hủy (bỏ các sửa đổi, bản dịch sơ vẫn giữ).
 - Bản dịch đã sửa được giữ lại ở các lần chạy sau (chỉ dịch câu mới/câu có OCR thay đổi). `--retranslate` để dịch lại toàn bộ.
 
 Kết quả trong `result/<chap>/step4/`:

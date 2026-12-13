@@ -1,4 +1,4 @@
-"""Step 4: rough-translate Step 3 dialogue (Gemini / local Ollama / Google Translate free), then review & edit."""
+"""Step 4: rough-translate Step 3 dialogue (local Ollama, Google Translate free as fallback), then review & edit."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from typing import Any, Callable
 from seikou_translator.ui import bind_recenter, place_centered
 
 TRANSLATIONS_FILE = "translations.json"
-DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
 DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+ENGINES = ("auto", "ollama", "google")
 
 Entry = dict[str, Any]
 TranslateFn = Callable[[list[Entry]], dict[str, str]]  # entries -> {id: translation}
@@ -105,7 +105,7 @@ def make_google_fn(target: str = "vi", delay: float = 0.15, log_fn: Callable[[st
     return _translate
 
 
-GEMINI_PROMPT = """You are a professional translator of Chinese manhua (comics) into natural, fluent Vietnamese.
+TRANSLATE_PROMPT = """You are a professional translator of Chinese manhua (comics) into natural, fluent Vietnamese.
 Translate every item of the JSON list below. Rules:
 - Items are in reading order and belong to one chapter; use the surrounding lines as context.
 - Keep forms of address and pronouns consistent for each character (choose Vietnamese pronouns that
@@ -120,71 +120,6 @@ Translate every item of the JSON list below. Rules:
 Items:
 {items}
 """
-
-
-def make_gemini_fn(
-    api_key: str,
-    model: str = DEFAULT_GEMINI_MODEL,
-    glossary: list[str] | None = None,
-    chunk_size: int = 120,
-    log_fn: Callable[[str], None] | None = print,
-) -> TranslateFn:
-    """Translate the whole chapter with Gemini (chunked), returning {id: translation}."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    glossary_text = ""
-    if glossary:
-        glossary_text = "- Always use this glossary (Chinese = Vietnamese):\n" + "\n".join(
-            f"  {line}" for line in glossary
-        )
-
-    def _call(items: list[dict[str, str]]) -> dict[str, str]:
-        prompt = GEMINI_PROMPT.replace("{glossary}", glossary_text).replace(
-            "{items}", json.dumps(items, ensure_ascii=False, indent=1)
-        )
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.3,
-                "responseMimeType": "application/json",
-                "responseSchema": {
-                    "type": "ARRAY",
-                    "items": {
-                        "type": "OBJECT",
-                        "properties": {"id": {"type": "STRING"}, "translation": {"type": "STRING"}},
-                        "required": ["id", "translation"],
-                    },
-                },
-            },
-        }
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                data = _post_json(url, payload, {"x-goog-api-key": api_key})
-                text = "".join(
-                    part.get("text", "") for part in data["candidates"][0]["content"]["parts"]
-                )
-                return {str(o["id"]): str(o["translation"]).strip() for o in json.loads(text)}
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "replace")[:300]
-                last_exc = RuntimeError(f"HTTP {exc.code}: {detail}")
-                if exc.code in (400, 401, 403, 404):
-                    break  # bad key / model: retrying will not help
-            except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as exc:
-                last_exc = exc
-            time.sleep(2.0 * (attempt + 1))
-        raise RuntimeError(f"Gemini request failed: {last_exc}")
-
-    def _translate(entries: list[Entry]) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for start in range(0, len(entries), chunk_size):
-            chunk = entries[start : start + chunk_size]
-            items = [{"id": e["id"], "type": e["type"], "text": e["text"]} for e in chunk]
-            if log_fn is not None:
-                log_fn(f"  Gemini ({model}): items {start + 1}-{start + len(chunk)} / {len(entries)}")
-            out.update(_call(items))
-        return out
-
-    return _translate
 
 
 def _parse_translation_list(text: str) -> dict[str, str]:
@@ -248,7 +183,7 @@ def make_ollama_fn(
     }
 
     def _call(items: list[dict[str, str]]) -> dict[str, str]:
-        prompt = GEMINI_PROMPT.replace("{glossary}", glossary_text).replace(
+        prompt = TRANSLATE_PROMPT.replace("{glossary}", glossary_text).replace(
             "{items}", json.dumps(items, ensure_ascii=False, indent=1)
         ) + '\nReturn JSON as {"items": [{"id": ..., "translation": ...}, ...]}.'
         payload = {
@@ -410,13 +345,13 @@ def review_translations_gui(
     images_dir: Path,
     retranslate_fn: Callable[[str], str] | None = None,
     max_display_width: int = 640,
-    translators: list[tuple[str, TranslateFn]] | None = None,
+    translators: list[tuple[str, str, TranslateFn]] | None = None,
 ) -> bool:
     """Edit translations panel by panel. Returns False if cancelled (edits discarded).
 
-    translators: extra engines as (button label, TranslateFn), e.g. ("Ollama", ...). Each line gets a
-    button per engine (the whole panel is sent as context, only that line is replaced) and the panel
-    header gets a button that retranslates every line of the panel. Calls run in a background thread.
+    translators: extra engines as (button label, engine name, TranslateFn), e.g.
+    ("Ollama", "ollama:qwen3.5:9b", fn). Each line gets a button per engine: the whole panel is sent
+    as context but only that line is replaced. Calls run in a background thread.
     """
     import queue
     import threading
@@ -432,8 +367,9 @@ def review_translations_gui(
     root.geometry("1360x920")
     state: dict[str, Any] = {"page": 0, "photo": None, "ok": False, "selected": None, "scale": 1.0}
     editors: dict[str, tk.Text] = {}
+    engine_labels: dict[str, tk.Label] = {}
     translators = list(translators or [])
-    results: "queue.Queue[tuple[int, dict[str, str] | None, str]]" = queue.Queue()
+    results: "queue.Queue[tuple[int, dict[str, str] | None, str, str]]" = queue.Queue()
     busy: dict[str, Any] = {"jobs": 0}
 
     tk.Label(
@@ -489,54 +425,56 @@ def review_translations_gui(
             b["translation"] = text
             b["reviewed"] = True
 
-    def run_engine(label: str, fn: TranslateFn, only_id: str | None = None) -> None:
-        """Translate the current panel with `fn` in a thread; replace one line or all of them."""
+    def run_engine(label: str, engine_name: str, fn: TranslateFn, only_id: str) -> None:
+        """Retranslate one line with `fn` in a thread (the whole panel is sent as context)."""
         page_idx = state["page"]
         entries = [
             {"id": b["id"], "type": b["type"], "text": b["text"]}
             for b in pages[page_idx]["bubbles"] if is_translatable(b)
         ]
-        if only_id is not None and label == "Google":
-            entries = [e for e in entries if e["id"] == only_id]  # no context benefit, keep it fast
         busy["jobs"] += 1
-        status.configure(text=f"{label}: translating {'1 line' if only_id else f'{len(entries)} lines'}...")
+        status.configure(text=f"{label}: translating {only_id}...")
 
         def work() -> None:
             try:
                 out = fn(entries)
-                if only_id is not None:
-                    out = {only_id: out.get(only_id, "")}
-                results.put((page_idx, out, label))
+                results.put((page_idx, {only_id: out.get(only_id, "")}, label, engine_name))
             except Exception as exc:  # noqa: BLE001 - show it in the window
-                results.put((page_idx, None, f"{label} failed: {exc}"))
+                results.put((page_idx, None, f"{label} failed: {exc}", engine_name))
 
         threading.Thread(target=work, daemon=True).start()
 
     def poll_results() -> None:
         try:
             while True:
-                page_idx, out, label = results.get_nowait()
+                page_idx, out, label, engine_name = results.get_nowait()
                 busy["jobs"] = max(0, busy["jobs"] - 1)
                 if out is None:
                     status.configure(text=label)
                     continue
-                engine_name = f"{label.lower()}"
+                empty = False
                 for b in pages[page_idx]["bubbles"]:
-                    text = out.get(b["id"], "").strip()
+                    if b["id"] not in out:
+                        continue
+                    text = out[b["id"]].strip()
                     if not text:
+                        empty = True
                         continue
                     b["engine"] = engine_name
-                    widget = editors.get(b["id"]) if page_idx == state["page"] else None
+                    on_screen = page_idx == state["page"]
+                    widget = editors.get(b["id"]) if on_screen else None
                     if widget is not None:
                         widget.delete("1.0", "end")
                         widget.insert("1.0", text)
+                        head = engine_labels.get(b["id"])
+                        if head is not None:
+                            head.configure(text=f"{b['id']}  [{b['type']}]  {engine_name}")
                     else:
                         b["translation"] = text  # user already moved to another panel
-                missing = sum(1 for v in out.values() if not v.strip())
-                status.configure(
-                    text=f"{label}: done" + (f" ({missing} line(s) empty - kept)" if missing else "")
-                    if busy["jobs"] == 0 else f"{busy['jobs']} job(s) running..."
-                )
+                if busy["jobs"]:
+                    status.configure(text=f"{busy['jobs']} job(s) running...")
+                else:
+                    status.configure(text=f"{label}: " + ("empty answer - kept the old text" if empty else "done"))
         except queue.Empty:
             pass
         if root.winfo_exists():
@@ -582,6 +520,7 @@ def review_translations_gui(
     def render() -> None:
         page = pages[state["page"]]
         editors.clear()
+        engine_labels.clear()
         for child in list_frame.winfo_children():
             child.destroy()
 
@@ -603,24 +542,17 @@ def review_translations_gui(
         reviewed = sum(bool(b.get("reviewed")) for b in entries)
         title.configure(text=f"Panel {state['page'] + 1}/{len(pages)}: {page.get('source')}   ({reviewed}/{len(entries)} reviewed)")
         root.title(f"Step 4 - review translations - panel {state['page'] + 1}/{len(pages)}")
-        for child in panel_bar.winfo_children():
-            if child is not status:
-                child.destroy()
-        for label, fn in reversed(translators):
-            tk.Button(
-                panel_bar, text=f"{label}: whole panel", font=("Segoe UI", 8),
-                command=lambda lb=label, f=fn: run_engine(lb, f),
-            ).pack(side="right", padx=(4, 0))
 
         for b in entries:
             box = tk.Frame(list_frame, bg="#2b2b2b", padx=6, pady=4)
             box.pack(side="top", fill="x", pady=3)
             head = tk.Frame(box, bg="#2b2b2b")
             head.pack(fill="x")
-            tk.Label(
+            engine_labels[b["id"]] = tk.Label(
                 head, text=f"{b['id']}  [{b['type']}]  {b.get('engine', '')}",
                 bg="#2b2b2b", fg="#9cf", font=("Segoe UI", 9, "bold"),
-            ).pack(side="left")
+            )
+            engine_labels[b["id"]].pack(side="left")
             if retranslate_fn is not None:
                 def redo(entry: Entry = b) -> None:
                     try:
@@ -632,10 +564,10 @@ def review_translations_gui(
                     widget.insert("1.0", new)
 
                 tk.Button(head, text="Google", command=redo, font=("Segoe UI", 8)).pack(side="right")
-            for label, fn in reversed(translators):
+            for label, engine_name, fn in reversed(translators):
                 tk.Button(
                     head, text=label, font=("Segoe UI", 8),
-                    command=lambda lb=label, f=fn, bid=b["id"]: run_engine(lb, f, only_id=bid),
+                    command=lambda lb=label, en=engine_name, f=fn, bid=b["id"]: run_engine(lb, en, f, bid),
                 ).pack(side="right", padx=(0, 4))
             # Source text: read-only but selectable (drag / Ctrl+A, then Ctrl+C), plus a Copy button.
             source = tk.Text(
@@ -718,12 +650,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", type=Path, default=None, help="Output directory (default: sibling 'step4').")
     parser.add_argument(
         "--engine",
-        choices=["auto", "gemini", "ollama", "google"],
+        choices=list(ENGINES),
         default=None,
-        help="auto = Gemini if GEMINI_API_KEY is set, else Ollama if OLLAMA_MODEL is set, else Google "
-        "Translate free (default: env TRANSLATE_ENGINE or auto).",
+        help="auto = local Ollama if it is running (with a model installed), else Google Translate free "
+        "(default: env TRANSLATE_ENGINE or auto).",
     )
-    parser.add_argument("--gemini-model", default=None, help=f"Gemini model (default: env GEMINI_MODEL or {DEFAULT_GEMINI_MODEL}).")
     parser.add_argument("--ollama-model", default=None, help=f"Ollama model (default: env OLLAMA_MODEL or {DEFAULT_OLLAMA_MODEL}).")
     parser.add_argument("--ollama-host", default=None, help=f"Ollama server (default: env OLLAMA_HOST or {DEFAULT_OLLAMA_HOST}).")
     parser.add_argument(
@@ -733,7 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", default="vi", help="Target language code (default: vi).")
     parser.add_argument(
         "--glossary", type=Path, default=Path("assets/glossary.txt"),
-        help="Glossary file for Gemini/Ollama, lines like '宋爵爷 = Tống tước gia' (default: assets/glossary.txt).",
+        help="Glossary file for Ollama, lines like '宋爵爷 = Tống tước gia' (default: assets/glossary.txt).",
     )
     parser.add_argument("--retranslate", action="store_true", help="Translate everything again (drops edits).")
     parser.add_argument("--review", action="store_true", help="Open the review window after translating.")
@@ -756,38 +687,45 @@ def main(argv: list[str] | None = None) -> int:
     if not args.retranslate:
         merge_previous(doc, previous)
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    model = args.gemini_model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    glossary = load_glossary(args.glossary)
     google_fn = make_google_fn(target=args.target)
-    ollama_env_model = os.environ.get("OLLAMA_MODEL", "").strip()
-    ollama_model = args.ollama_model or ollama_env_model or DEFAULT_OLLAMA_MODEL
+
+    # Ollama: is it running, and is the wanted model installed?
+    ollama_model = args.ollama_model or os.environ.get("OLLAMA_MODEL", "").strip() or DEFAULT_OLLAMA_MODEL
     ollama_host = args.ollama_host or os.environ.get("OLLAMA_HOST", "").strip() or DEFAULT_OLLAMA_HOST
     if not ollama_host.startswith("http"):
         ollama_host = "http://" + ollama_host  # OLLAMA_HOST is often set as "127.0.0.1:11434"
+    installed = ollama_models(ollama_host)
+    if installed and ollama_model not in installed and f"{ollama_model}:latest" not in installed:
+        print(f"Ollama model '{ollama_model}' is not installed - using {installed[0]} "
+              f"(set OLLAMA_MODEL in .env, or run: ollama pull {ollama_model}).")
+        ollama_model = installed[0]
+    ollama_ok = bool(installed)
+
     engine = (args.engine or os.environ.get("TRANSLATE_ENGINE", "").strip().lower() or "auto")
-    if engine not in ("auto", "gemini", "ollama", "google"):
+    if engine not in ENGINES:
         print(f"Unknown TRANSLATE_ENGINE '{engine}' - using auto.")
         engine = "auto"
     if engine == "auto":
-        engine = "gemini" if api_key else ("ollama" if (ollama_env_model or args.ollama_model) else "google")
-    if engine == "gemini" and not api_key:
-        print("GEMINI_API_KEY is not set (environment or .env) - using Google Translate free.")
+        engine = "ollama" if ollama_ok else "google"
+        if not ollama_ok:
+            why = "is not running" if installed is None else "has no model installed"
+            print(f"[Tip] Ollama {why} at {ollama_host} - start Ollama (ollama pull {ollama_model}) "
+                  "for better local translation.")
+    if engine == "ollama" and not ollama_ok:
+        print(f"Ollama is not available at {ollama_host} - using Google Translate free.")
         engine = "google"
 
+    ollama_name = f"ollama:{ollama_model}"
+
     entries = load_entries(doc)
-    glossary = load_glossary(args.glossary)
     print(f"Translating {len(entries)} text regions with {engine}...")
-    if engine in ("gemini", "ollama"):
+    if engine == "ollama":
         if glossary:
             print(f"  Using glossary: {args.glossary} ({len(glossary)} entries)")
-        if engine == "gemini":
-            primary = make_gemini_fn(api_key, model=model, glossary=glossary)
-            name = f"gemini:{model}"
-        else:
-            chunk = args.ollama_chunk or int(os.environ.get("OLLAMA_CHUNK", "0") or 0) or 40
-            primary = make_ollama_fn(ollama_model, host=ollama_host, glossary=glossary, chunk_size=chunk)
-            name = f"ollama:{ollama_model}"
-        count = translate_document(doc, primary, name, google_fn, "google", args.retranslate)
+        chunk = args.ollama_chunk or int(os.environ.get("OLLAMA_CHUNK", "0") or 0) or 40
+        primary = make_ollama_fn(ollama_model, host=ollama_host, glossary=glossary, chunk_size=chunk)
+        count = translate_document(doc, primary, ollama_name, google_fn, "google", args.retranslate)
     else:
         count = translate_document(doc, google_fn, "google", retranslate=args.retranslate)
     write_outputs(doc, output_dir)
@@ -797,19 +735,12 @@ def main(argv: list[str] | None = None) -> int:
         images_dir = Path(doc.get("source_dir", step3_dir.parent / "step2"))
         print("Review and edit the translations in the review window...")
         retranslate_one = lambda text: google_translate_text(text, target=args.target)  # noqa: E731
-        translators: list[tuple[str, TranslateFn]] = []
-        installed = ollama_models(ollama_host)
-        if installed is not None:
-            if installed and ollama_model not in installed and f"{ollama_model}:latest" not in installed:
-                print(f"  Ollama model '{ollama_model}' is not installed - review button uses {installed[0]}"
-                      f" (set OLLAMA_MODEL or run: ollama pull {ollama_model}).")
-                ollama_model = installed[0]
-            if installed:
-                translators.append(("Ollama", make_ollama_fn(
-                    ollama_model, host=ollama_host, glossary=glossary, chunk_size=200, log_fn=None)))
-                print(f"  Review window: 'Ollama' buttons use {ollama_model}.")
-        if api_key:
-            translators.append(("Gemini", make_gemini_fn(api_key, model=model, glossary=glossary, log_fn=None)))
+        # Per-line "Ollama" button (whole panel sent as context) whenever Ollama is running.
+        translators: list[tuple[str, str, TranslateFn]] = []
+        if ollama_ok:
+            translators.append(("Ollama", ollama_name, make_ollama_fn(
+                ollama_model, host=ollama_host, glossary=glossary, chunk_size=200, log_fn=None)))
+            print(f"  Review window: 'Ollama' buttons use {ollama_model}.")
         if review_translations_gui(doc, images_dir, retranslate_fn=retranslate_one, translators=translators):
             write_outputs(doc, output_dir)
             print(f"Review saved to {output_dir}")
