@@ -111,8 +111,9 @@ Kết quả trong `result/<chap>/step3/`:
   OLLAMA_MODEL=qwen3.5:9b
   # OLLAMA_HOST=http://localhost:11434
   # OLLAMA_CHUNK=40
+  # OLLAMA_THINK=1
   ```
-  Nếu model trong `OLLAMA_MODEL` (mặc định `qwen3.5:9b`) chưa cài thì dùng model đầu tiên đã cài. Dòng lệnh: `--engine ollama --ollama-model qwen3.5:9b`. Mỗi lần gọi dịch `OLLAMA_CHUNK` câu (mặc định 40, giữ ngữ cảnh trong chunk); giảm xuống 15–20 nếu model nhỏ hay trả thiếu câu. Câu nào Ollama lỗi/thiếu sẽ tự dịch bù bằng Google. Model có chế độ "thinking" (Qwen3…) được tắt thinking để dịch nhanh hơn.
+  Nếu model trong `OLLAMA_MODEL` (mặc định `qwen3.5:9b`) chưa cài thì dùng model đầu tiên đã cài. Dòng lệnh: `--engine ollama --ollama-model qwen3.5:9b`. Mỗi lần gọi dịch `OLLAMA_CHUNK` câu (mặc định 40, giữ ngữ cảnh trong chunk); giảm xuống 15–20 nếu model nhỏ hay trả thiếu câu. Câu nào Ollama lỗi/thiếu sẽ tự dịch bù bằng Google. Chế độ **thinking** (model suy nghĩ trước khi trả lời, có ở Qwen3/Qwen3.5…) mặc định **tắt** để dịch nhanh; đặt `OLLAMA_THINK=1` để bật: chậm hơn khoảng 6 lần (với `qwen3.5:9b`: khoảng 50 giây cho 17 câu thay vì 8 giây) nhưng ít dịch sai nghĩa hơn ở câu dài/khó.
   - Model gợi ý cho tiếng Trung → Việt (dòng **Qwen** của Alibaba mạnh nhất về tiếng Trung, hiểu thành ngữ/xưng hô cổ trang tốt):
     - `qwen3.5:9b` (~6,6 GB, GPU 8 GB VRAM): cân bằng tốt, khuyên dùng.
     - Bản Qwen lớn hơn (vd `qwen3:30b` dạng MoE, hoặc cỡ lớn hơn của `qwen3.5` — xem ollama.com/library/qwen3.5) nếu có GPU 16–24 GB: dịch mượt và đúng xưng hô hơn rõ.

@@ -182,11 +182,16 @@ def make_ollama_fn(
     host: str = DEFAULT_OLLAMA_HOST,
     glossary: list[str] | None = None,
     chunk_size: int = 40,
-    num_ctx: int = 8192,
+    num_ctx: int = 16384,
+    think: bool = False,
     timeout: float = 600,
     log_fn: Callable[[str], None] | None = print,
 ) -> TranslateFn:
-    """Translate with a local Ollama model (chunked), returning {id: translation}."""
+    """Translate with a local Ollama model (chunked), returning {id: translation}.
+
+    think=True turns on the model's reasoning mode (~6x slower, fewer meaning errors); num_ctx is large
+    enough for the prompt, the reasoning and the JSON answer of a 40-line chunk.
+    """
     url = host.rstrip("/") + "/api/chat"
     glossary_text = ""
     if glossary:
@@ -218,7 +223,8 @@ def make_ollama_fn(
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "think": False,  # thinking models (qwen3...) are much slower and add nothing here
+            # Thinking (qwen3...) is ~6x slower but gets long/ambiguous lines right more often.
+            "think": think,
             "format": schema,
             "options": {"temperature": 0.2, "num_ctx": num_ctx},
         }
@@ -750,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
               f"(set OLLAMA_MODEL in .env, or run: ollama pull {ollama_model}).")
         ollama_model = installed[0]
     ollama_ok = bool(installed)
+    ollama_think = os.environ.get("OLLAMA_THINK", "0").strip().lower() in ("1", "true", "on", "yes")
 
     engine = (args.engine or os.environ.get("TRANSLATE_ENGINE", "").strip().lower() or "auto")
     if engine not in ENGINES:
@@ -773,7 +780,9 @@ def main(argv: list[str] | None = None) -> int:
         if glossary:
             print(f"  Using glossary: {args.glossary} ({len(glossary)} entries)")
         chunk = args.ollama_chunk or int(os.environ.get("OLLAMA_CHUNK", "0") or 0) or 40
-        primary = make_ollama_fn(ollama_model, host=ollama_host, glossary=glossary, chunk_size=chunk)
+        print(f"  Thinking mode is {'on (slower, better)' if ollama_think else 'off'}.")
+        primary = make_ollama_fn(
+            ollama_model, host=ollama_host, glossary=glossary, chunk_size=chunk, think=ollama_think)
         count = translate_document(doc, primary, ollama_name, google_fn, "google", args.retranslate)
     else:
         count = translate_document(doc, google_fn, "google", retranslate=args.retranslate)
@@ -787,7 +796,8 @@ def main(argv: list[str] | None = None) -> int:
         translators: list[tuple[str, str, TranslateFn]] = []
         if ollama_ok:
             translators.append(("Ollama", ollama_name, make_ollama_fn(
-                ollama_model, host=ollama_host, glossary=glossary, chunk_size=200, log_fn=None)))
+                ollama_model, host=ollama_host, glossary=glossary, chunk_size=200, log_fn=None,
+                think=ollama_think)))
             print(f"  Review window: 'Ollama' buttons use {ollama_model}.")
         if review_translations_gui(doc, images_dir, translators=translators):
             write_outputs(doc, output_dir)
