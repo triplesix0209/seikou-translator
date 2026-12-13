@@ -1,4 +1,4 @@
-"""Step 4: rough-translate Step 3 dialogue (Google Translate free / Gemini), then review & edit."""
+"""Step 4: rough-translate Step 3 dialogue (Gemini / local Ollama / Google Translate free), then review & edit."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from seikou_translator.ui import bind_recenter, place_centered
 
 TRANSLATIONS_FILE = "translations.json"
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
+DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 
 Entry = dict[str, Any]
 TranslateFn = Callable[[list[Entry]], dict[str, str]]  # entries -> {id: translation}
@@ -180,6 +182,109 @@ def make_gemini_fn(
             if log_fn is not None:
                 log_fn(f"  Gemini ({model}): items {start + 1}-{start + len(chunk)} / {len(entries)}")
             out.update(_call(items))
+        return out
+
+    return _translate
+
+
+def _parse_translation_list(text: str) -> dict[str, str]:
+    """Parse '[{"id":..,"translation":..}]' (or an object wrapping such a list) from model output."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        text = text[text.find("\n") + 1 :] if "\n" in text else text
+    start = min((i for i in (text.find("["), text.find("{")) if i >= 0), default=-1)
+    if start > 0:
+        text = text[start:]
+    data = json.loads(text)
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list)), [data])
+    return {
+        str(o["id"]): str(o.get("translation", "")).strip()
+        for o in data
+        if isinstance(o, dict) and "id" in o
+    }
+
+
+def make_ollama_fn(
+    model: str = DEFAULT_OLLAMA_MODEL,
+    host: str = DEFAULT_OLLAMA_HOST,
+    glossary: list[str] | None = None,
+    chunk_size: int = 40,
+    num_ctx: int = 8192,
+    timeout: float = 600,
+    log_fn: Callable[[str], None] | None = print,
+) -> TranslateFn:
+    """Translate with a local Ollama model (chunked), returning {id: translation}."""
+    url = host.rstrip("/") + "/api/chat"
+    glossary_text = ""
+    if glossary:
+        glossary_text = "- Always use this glossary (Chinese = Vietnamese):\n" + "\n".join(
+            f"  {line}" for line in glossary
+        )
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}, "translation": {"type": "string"}},
+                    "required": ["id", "translation"],
+                },
+            }
+        },
+        "required": ["items"],
+    }
+
+    def _call(items: list[dict[str, str]]) -> dict[str, str]:
+        prompt = GEMINI_PROMPT.replace("{glossary}", glossary_text).replace(
+            "{items}", json.dumps(items, ensure_ascii=False, indent=1)
+        ) + '\nReturn JSON as {"items": [{"id": ..., "translation": ...}, ...]}.'
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "think": False,  # thinking models (qwen3...) are much slower and add nothing here
+            "format": schema,
+            "options": {"temperature": 0.3, "num_ctx": num_ctx},
+        }
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                data = _post_json(url, payload, {}, timeout=timeout)
+                return _parse_translation_list(data["message"]["content"])
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                last_exc = RuntimeError(f"HTTP {exc.code}: {detail}")
+                if exc.code == 400 and "think" in detail:
+                    payload.pop("think", None)  # model / old server without thinking support
+                    continue
+                if exc.code == 404:
+                    last_exc = RuntimeError(f"model '{model}' not found - run: ollama pull {model}")
+                    break
+            except urllib.error.URLError as exc:
+                last_exc = RuntimeError(f"cannot reach Ollama at {host} ({exc.reason}) - is Ollama running?")
+                break
+            except (TimeoutError, KeyError, ValueError) as exc:
+                last_exc = exc
+            time.sleep(1.0)
+        raise RuntimeError(f"Ollama request failed: {last_exc}")
+
+    def _translate(entries: list[Entry]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for start in range(0, len(entries), chunk_size):
+            chunk = entries[start : start + chunk_size]
+            items = [{"id": e["id"], "type": e["type"], "text": e["text"]} for e in chunk]
+            if log_fn is not None:
+                log_fn(f"  Ollama ({model}): items {start + 1}-{start + len(chunk)} / {len(entries)}")
+            try:
+                out.update(_call(items))
+            except RuntimeError as exc:
+                if not out:
+                    raise  # nothing worked: let the caller report it and fall back
+                if log_fn is not None:
+                    log_fn(f"  [!] {exc}")  # keep earlier chunks; missing ids fall back to Google
         return out
 
     return _translate
@@ -521,15 +626,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", type=Path, default=None, help="Output directory (default: sibling 'step4').")
     parser.add_argument(
         "--engine",
-        choices=["auto", "gemini", "google"],
-        default="auto",
-        help="auto = Gemini if GEMINI_API_KEY is set (env or .env), otherwise Google Translate free.",
+        choices=["auto", "gemini", "ollama", "google"],
+        default=None,
+        help="auto = Gemini if GEMINI_API_KEY is set, else Ollama if OLLAMA_MODEL is set, else Google "
+        "Translate free (default: env TRANSLATE_ENGINE or auto).",
     )
     parser.add_argument("--gemini-model", default=None, help=f"Gemini model (default: env GEMINI_MODEL or {DEFAULT_GEMINI_MODEL}).")
+    parser.add_argument("--ollama-model", default=None, help=f"Ollama model (default: env OLLAMA_MODEL or {DEFAULT_OLLAMA_MODEL}).")
+    parser.add_argument("--ollama-host", default=None, help=f"Ollama server (default: env OLLAMA_HOST or {DEFAULT_OLLAMA_HOST}).")
+    parser.add_argument(
+        "--ollama-chunk", type=int, default=None,
+        help="Lines per Ollama request (default: env OLLAMA_CHUNK or 40; lower it for small models/VRAM).",
+    )
     parser.add_argument("--target", default="vi", help="Target language code (default: vi).")
     parser.add_argument(
         "--glossary", type=Path, default=Path("assets/glossary.txt"),
-        help="Glossary file for Gemini, lines like '宋爵爷 = Tống tước gia' (default: assets/glossary.txt).",
+        help="Glossary file for Gemini/Ollama, lines like '宋爵爷 = Tống tước gia' (default: assets/glossary.txt).",
     )
     parser.add_argument("--retranslate", action="store_true", help="Translate everything again (drops edits).")
     parser.add_argument("--review", action="store_true", help="Open the review window after translating.")
@@ -555,21 +667,35 @@ def main(argv: list[str] | None = None) -> int:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     model = args.gemini_model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
     google_fn = make_google_fn(target=args.target)
-    engine = args.engine
+    ollama_env_model = os.environ.get("OLLAMA_MODEL", "").strip()
+    ollama_model = args.ollama_model or ollama_env_model or DEFAULT_OLLAMA_MODEL
+    ollama_host = args.ollama_host or os.environ.get("OLLAMA_HOST", "").strip() or DEFAULT_OLLAMA_HOST
+    if not ollama_host.startswith("http"):
+        ollama_host = "http://" + ollama_host  # OLLAMA_HOST is often set as "127.0.0.1:11434"
+    engine = (args.engine or os.environ.get("TRANSLATE_ENGINE", "").strip().lower() or "auto")
+    if engine not in ("auto", "gemini", "ollama", "google"):
+        print(f"Unknown TRANSLATE_ENGINE '{engine}' - using auto.")
+        engine = "auto"
     if engine == "auto":
-        engine = "gemini" if api_key else "google"
+        engine = "gemini" if api_key else ("ollama" if (ollama_env_model or args.ollama_model) else "google")
     if engine == "gemini" and not api_key:
         print("GEMINI_API_KEY is not set (environment or .env) - using Google Translate free.")
         engine = "google"
 
     entries = load_entries(doc)
     print(f"Translating {len(entries)} text regions with {engine}...")
-    if engine == "gemini":
+    if engine in ("gemini", "ollama"):
         glossary = load_glossary(args.glossary)
         if glossary:
             print(f"  Using glossary: {args.glossary} ({len(glossary)} entries)")
-        primary = make_gemini_fn(api_key, model=model, glossary=glossary)
-        count = translate_document(doc, primary, f"gemini:{model}", google_fn, "google", args.retranslate)
+        if engine == "gemini":
+            primary = make_gemini_fn(api_key, model=model, glossary=glossary)
+            name = f"gemini:{model}"
+        else:
+            chunk = args.ollama_chunk or int(os.environ.get("OLLAMA_CHUNK", "0") or 0) or 40
+            primary = make_ollama_fn(ollama_model, host=ollama_host, glossary=glossary, chunk_size=chunk)
+            name = f"ollama:{ollama_model}"
+        count = translate_document(doc, primary, name, google_fn, "google", args.retranslate)
     else:
         count = translate_document(doc, google_fn, "google", retranslate=args.retranslate)
     write_outputs(doc, output_dir)

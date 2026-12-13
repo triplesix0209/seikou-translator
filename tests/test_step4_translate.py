@@ -149,3 +149,32 @@ def test_gemini_request_and_response_parsing(monkeypatch) -> None:
     assert sent["headers"] == {"x-goog-api-key": "KEY"}  # key in header, never in the URL
     assert "宋爵爷 = Tống tước gia" in sent["payload"]["contents"][0]["parts"][0]["text"]
     assert sent["payload"]["generationConfig"]["responseMimeType"] == "application/json"
+
+
+def test_parse_translation_list_accepts_wrapped_and_fenced_output() -> None:
+    from seikou_translator.step4_translate import _parse_translation_list
+
+    assert _parse_translation_list('{"items": [{"id": "a", "translation": " Xin chào "}]}') == {"a": "Xin chào"}
+    assert _parse_translation_list('```json\n[{"id": "b", "translation": "Tạm biệt"}]\n```') == {"b": "Tạm biệt"}
+
+
+def test_ollama_fn_chunks_and_sends_schema(monkeypatch) -> None:
+    from seikou_translator import step4_translate as s4
+
+    calls = []
+
+    def fake_post(url, payload, headers, timeout=120):
+        calls.append((url, payload))
+        items = json.loads(payload["messages"][0]["content"].split("Items:\n", 1)[1].rsplit("\nReturn JSON", 1)[0])
+        return {"message": {"content": json.dumps({"items": [{"id": i["id"], "translation": "VI:" + i["text"]} for i in items]})}}
+
+    monkeypatch.setattr(s4, "_post_json", fake_post)
+    fn = s4.make_ollama_fn("qwen-test", host="http://h:1/", glossary=["你 = ngươi"], chunk_size=1, log_fn=None)
+    out = fn([{"id": "x", "type": "bubble", "text": "你好"}, {"id": "y", "type": "box", "text": "再见"}])
+    assert out == {"x": "VI:你好", "y": "VI:再见"}
+    assert len(calls) == 2
+    url, payload = calls[0]
+    assert url == "http://h:1/api/chat"
+    assert payload["model"] == "qwen-test" and payload["think"] is False and payload["stream"] is False
+    assert "items" in payload["format"]["properties"]
+    assert "你 = ngươi" in payload["messages"][0]["content"]
